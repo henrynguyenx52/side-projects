@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildMiniMaxH3CommandTemplate,
   createLineReader,
   expandCommand,
+  normalizeVideoApiModel,
   parseAigcProgressLine,
+  parseDataUrlOrBase64,
   parsePort,
   parseSshCommand,
+  pickPrimaryVideoOutput,
   safeName,
   shellQuote,
   validateRemoteBase,
@@ -24,6 +28,22 @@ test('expandCommand expands supported placeholders only', () => {
     inputDir: '/tmp/in', outputDir: '/tmp/out', images: ['/tmp/in/a.png'], videos: [], prompt: '', runner: '/tmp/run.py', workflow: '/tmp/flow.json',
   });
   assert.equal(result, "run '/tmp/run.py' --workflow '/tmp/flow.json' --in '/tmp/in' --images '/tmp/in/a.png' --x {unknown}");
+});
+
+test('expandCommand handles MiniMax H3 FL2VA with empty images and prompt', () => {
+  const result = expandCommand('python {runner} --images {images} --prompt {prompt} --output-dir {output_dir}', {
+    inputDir: '/tmp/in',
+    outputDir: '/tmp/out',
+    images: [],
+    videos: [],
+    prompt: "Drama scene 'VIP 2'",
+    runner: '/tmp/minimax_h3_pipeline.py',
+    workflow: '',
+  });
+  assert.equal(
+    result,
+    `python '/tmp/minimax_h3_pipeline.py' --images  --prompt 'Drama scene '"'"'VIP 2'"'"'' --output-dir '/tmp/out'`,
+  );
 });
 
 test('remote base and port validation', () => {
@@ -65,4 +85,72 @@ test('createLineReader handles partial chunks and trailing flush', () => {
   assert.deepEqual(lines, ['first', 'second']);
   reader.flush();
   assert.deepEqual(lines, ['first', 'second', 'third']);
+});
+
+test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate build valid flags', () => {
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-fl2va-turbo'), {
+    preset: 'minimax_h3_fl2va_turbo',
+    task: 'fl2va',
+    turbo: true,
+    modelId: 'minimax-h3-fl2va-turbo',
+  });
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-fl2va'), {
+    preset: 'minimax_h3_fl2va',
+    task: 'fl2va',
+    turbo: false,
+    modelId: 'minimax-h3-fl2va',
+  });
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-ref2va-turbo'), {
+    preset: 'minimax_h3_ref2va_turbo',
+    task: 'ref2va',
+    turbo: true,
+    modelId: 'minimax-h3-ref2va-turbo',
+  });
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-ref2va'), {
+    preset: 'minimax_h3_ref2va',
+    task: 'ref2va',
+    turbo: false,
+    modelId: 'minimax-h3-ref2va',
+  });
+  assert.throws(() => normalizeVideoApiModel('unknown-model'));
+
+  const cmd = buildMiniMaxH3CommandTemplate({ duration: 8, turbo: true, precision: 'int8' });
+  assert.match(cmd, /--task fl2va --images \{images\} --prompt \{prompt\} --duration 8 --turbo --precision int8/);
+  const refCmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    duration: 7,
+    turbo: true,
+    precision: 'int8',
+    ratio: '9:16',
+    refSize: 'max',
+    guideFirst: true,
+    hasAudios: true,
+  });
+  assert.match(refCmd, /--task ref2va --images \{images\} --prompt \{prompt\} --duration 7 --turbo --precision int8 --ref-size max --guide-first --audios \{audios\} --ratio '9:16'/);
+  assert.equal(
+    expandCommand('--images {images} --audios {audios}', {
+      inputDir: '/tmp/in',
+      outputDir: '/tmp/out',
+      images: ['/tmp/in/a.png'],
+      videos: [],
+      audios: ['/tmp/in/v1.wav', '/tmp/in/v2.wav'],
+    }),
+    "--images '/tmp/in/a.png' --audios '/tmp/in/v1.wav' '/tmp/in/v2.wav'",
+  );
+  assert.throws(() => buildMiniMaxH3CommandTemplate({ duration: 99 }));
+});
+
+test('parseDataUrlOrBase64 and pickPrimaryVideoOutput handle API payloads', () => {
+  const fromDataUrl = parseDataUrlOrBase64('data:image/jpeg;base64,/9j/4AAQ', 'first');
+  assert.equal(fromDataUrl.originalname, 'first.jpg');
+  assert.ok(fromDataUrl.buffer.length > 0);
+
+  const fromStructured = parseDataUrlOrBase64({ type: 'base64', data: 'iVBORw0KGgo=', mimeType: 'image/png', name: 'shot01.png' });
+  assert.equal(fromStructured.originalname, 'shot01.png');
+
+  assert.equal(
+    pickPrimaryVideoOutput([{ name: 'run-report.json' }, { name: 'MINIMAX_H3_FL2VA_TURBO_00001.mp4' }]),
+    'MINIMAX_H3_FL2VA_TURBO_00001.mp4',
+  );
+  assert.equal(pickPrimaryVideoOutput([{ name: 'run-report.json' }]), null);
 });

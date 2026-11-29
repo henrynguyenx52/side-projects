@@ -81,7 +81,7 @@ class Scail2InstallerTest(unittest.TestCase):
         def download(_url, destination):
             barrier.wait(timeout=5)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.touch()
+            destination.write_bytes(b"0" * (2 * 1024 * 1024))
             return "downloaded"
 
         specs = {
@@ -93,6 +93,69 @@ class Scail2InstallerTest(unittest.TestCase):
             result = INSTALLER.download_models(Path(directory), specs)
         self.assertEqual(result[0]["name"], "wan.safetensors")
         self.assertEqual({item["name"] for item in result}, specs.keys())
+
+    def test_uses_hf_xet_for_huggingface_urls_and_aria2_with_stall_limits(self):
+        parsed = INSTALLER.parse_huggingface_url(
+            "https://huggingface.co/Comfy-Org/SCAIL-2/resolve/main/diffusion_models/wan2.1_14B_SCAIL_2_fp8_scaled.safetensors"
+        )
+        self.assertEqual(
+            parsed,
+            ("Comfy-Org/SCAIL-2", "main", "diffusion_models/wan2.1_14B_SCAIL_2_fp8_scaled.safetensors"),
+        )
+        aria = INSTALLER.build_download_command("https://example.invalid/m", Path("/tmp/m.part"), use_aria2=True)
+        self.assertEqual(aria[0], "aria2c")
+        self.assertIn("--lowest-speed-limit=64K", aria)
+        self.assertIn("--timeout=20", aria)
+
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "wan.safetensors"
+            with patch.object(INSTALLER, "hf_xet_available", return_value=True), patch.object(
+                INSTALLER, "download_with_hf_xet", return_value="downloaded"
+            ) as hf_fn:
+                state = INSTALLER.download(
+                    "https://huggingface.co/Comfy-Org/SCAIL-2/resolve/main/diffusion_models/wan.safetensors",
+                    dest,
+                )
+            self.assertEqual(state, "downloaded")
+            hf_fn.assert_called_once_with("Comfy-Org/SCAIL-2", "main", "diffusion_models/wan.safetensors", dest)
+
+    def test_install_models_overlaps_sageattention_with_downloads_and_fails_fast_on_disk(self):
+        barrier = Barrier(2)
+
+        def fake_sage(_python):
+            barrier.wait(timeout=5)
+
+        def fake_download(_comfy, models, **_kwargs):
+            barrier.wait(timeout=5)
+            return [{"name": name, "directory": d, "path": name, "bytes": 1, "state": "downloaded", "url": u}
+                    for name, (d, u) in models.items()]
+
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            out = Path(directory) / "out"
+            out.mkdir()
+            timings = {}
+            with patch.multiple(
+                INSTALLER,
+                reexec_with_torch_python_if_available=lambda: None,
+                environment_files_ready=lambda _c: True,
+                check_model_disk_space=lambda *_a: 1024,
+                install_sageattention=fake_sage,
+                download_models=fake_download,
+            ), patch.object(INSTALLER.shutil, "which", return_value="/usr/bin/aria2c"):
+                res = INSTALLER.install_models(comfy, {"m.safetensors": ("vae", "https://example.invalid/m")}, out, timings)
+            self.assertEqual(len(res), 1)
+
+            with patch.multiple(
+                INSTALLER,
+                reexec_with_torch_python_if_available=lambda: None,
+                environment_files_ready=lambda _c: True,
+                check_model_disk_space=lambda *_a: (_ for _ in ()).throw(RuntimeError("Không đủ dung lượng")),
+                install_sageattention=lambda _py: self.fail("should fail disk check before SageAttention"),
+                download_models=lambda *_a, **_kw: self.fail("should fail disk check before download"),
+            ), patch.object(INSTALLER.shutil, "which", return_value="/usr/bin/aria2c"):
+                with self.assertRaisesRegex(RuntimeError, "Không đủ dung lượng"):
+                    INSTALLER.install_models(comfy, {"m.safetensors": ("vae", "https://example.invalid/m")}, out, {})
 
     def test_only_retries_unfinished_repository_requirements(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,11 +229,28 @@ class Scail2InstallerTest(unittest.TestCase):
                     self.assertEqual(commands.call_count, 2)
                     self.assertIn("--target", commands.call_args.args[0])
 
+    @patch.object(INSTALLER, "sageattention_ready", side_effect=[False, True])
+    @patch.object(INSTALLER, "sage_wheel_name", return_value="sageattention-test.whl")
+    @patch.object(INSTALLER, "find_sage_wheel", side_effect=RuntimeError("Không tìm thấy wheel"))
+    @patch.object(INSTALLER, "find_nvcc", return_value="/usr/local/cuda/bin/nvcc")
+    @patch.object(INSTALLER, "run")
+    @patch.object(INSTALLER, "pip_install")
+    @patch.object(INSTALLER.subprocess, "run")
+    def test_builds_sageattention_from_source_when_wheel_missing(self, sub_run, pip_inst, run, _nvcc, _find, _name, _ready):
+        sub_run.return_value.stdout = "[8, 9]"
+        INSTALLER.install_sageattention("python3")
+        pip_inst.assert_called_once()
+        env = run.call_args.kwargs["env"]
+        self.assertIn("-std=c++20", env["CXX_APPEND_FLAGS"])
+        self.assertIn("-std=c++20", env["NVCC_APPEND_FLAGS"])
+        self.assertEqual(env["TORCH_CUDA_ARCH_LIST"], "8.9")
+
     @patch.object(INSTALLER, "sageattention_ready", return_value=False)
     @patch.object(INSTALLER, "sage_wheel_name", return_value="sageattention-test.whl")
     @patch.object(INSTALLER, "find_sage_wheel", side_effect=RuntimeError("Không tìm thấy wheel"))
+    @patch.object(INSTALLER, "find_nvcc", return_value=None)
     @patch.object(INSTALLER, "run")
-    def test_missing_wheel_stops_without_building(self, run, _find, _name, _ready):
+    def test_missing_wheel_and_nvcc_stops_without_building(self, run, _nvcc, _find, _name, _ready):
         with self.assertRaisesRegex(RuntimeError, "chọn instance khác"):
             INSTALLER.install_sageattention("python3")
         run.assert_not_called()

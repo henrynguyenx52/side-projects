@@ -14,14 +14,15 @@ export function expandCommand(template, context) {
   const replacements = {
     input_dir: shellQuote(context.inputDir),
     output_dir: shellQuote(context.outputDir),
-    images: context.images.map(shellQuote).join(' '),
-    videos: context.videos.map(shellQuote).join(' '),
+    images: (context.images || []).map(shellQuote).join(' '),
+    videos: (context.videos || []).map(shellQuote).join(' '),
+    audios: (context.audios || []).map(shellQuote).join(' '),
     prompt: shellQuote(context.prompt || ''),
     runner: shellQuote(context.runner || ''),
     workflow: shellQuote(context.workflow || ''),
   };
 
-  return template.replace(/\{(input_dir|output_dir|images|videos|prompt|runner|workflow)\}/g, (_, key) => replacements[key]);
+  return template.replace(/\{(input_dir|output_dir|images|videos|audios|prompt|runner|workflow)\}/g, (_, key) => replacements[key]);
 }
 
 export function validateRemoteBase(remoteBase) {
@@ -131,4 +132,120 @@ export function createLineReader(onLine) {
       }
     },
   };
+}
+
+const MIME_TO_EXT = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/aac': '.aac',
+  'audio/ogg': '.ogg',
+  'audio/flac': '.flac',
+};
+
+export function pickPrimaryVideoOutput(outputs = []) {
+  const mp4 = outputs.find((item) => typeof item?.name === 'string' && /\.mp4$/i.test(item.name));
+  return mp4 ? mp4.name : null;
+}
+
+const VIDEO_API_MODELS = {
+  'minimax-h3-fl2va-turbo': { preset: 'minimax_h3_fl2va_turbo', task: 'fl2va', turbo: true, modelId: 'minimax-h3-fl2va-turbo' },
+  minimax_h3_fl2va_turbo: { preset: 'minimax_h3_fl2va_turbo', task: 'fl2va', turbo: true, modelId: 'minimax-h3-fl2va-turbo' },
+  'minimax-h3-fl2va': { preset: 'minimax_h3_fl2va', task: 'fl2va', turbo: false, modelId: 'minimax-h3-fl2va' },
+  minimax_h3_fl2va: { preset: 'minimax_h3_fl2va', task: 'fl2va', turbo: false, modelId: 'minimax-h3-fl2va' },
+  standard: { preset: 'minimax_h3_fl2va', task: 'fl2va', turbo: false, modelId: 'minimax-h3-fl2va' },
+  turbo: { preset: 'minimax_h3_fl2va_turbo', task: 'fl2va', turbo: true, modelId: 'minimax-h3-fl2va-turbo' },
+  'minimax-h3-ref2va-turbo': { preset: 'minimax_h3_ref2va_turbo', task: 'ref2va', turbo: true, modelId: 'minimax-h3-ref2va-turbo' },
+  minimax_h3_ref2va_turbo: { preset: 'minimax_h3_ref2va_turbo', task: 'ref2va', turbo: true, modelId: 'minimax-h3-ref2va-turbo' },
+  'minimax-h3-ref2va': { preset: 'minimax_h3_ref2va', task: 'ref2va', turbo: false, modelId: 'minimax-h3-ref2va' },
+  minimax_h3_ref2va: { preset: 'minimax_h3_ref2va', task: 'ref2va', turbo: false, modelId: 'minimax-h3-ref2va' },
+};
+
+export function normalizeVideoApiModel(modelId) {
+  const raw = String(modelId || 'minimax-h3-fl2va-turbo').trim().toLowerCase();
+  const matched = VIDEO_API_MODELS[raw];
+  if (matched) return { ...matched };
+  throw new Error(
+    `Model không được hỗ trợ: ${modelId}. Chọn minimax-h3-fl2va-turbo, minimax-h3-fl2va, minimax-h3-ref2va-turbo hoặc minimax-h3-ref2va`,
+  );
+}
+
+export function buildMiniMaxH3CommandTemplate({
+  task = 'fl2va',
+  duration = 7,
+  turbo = true,
+  precision = 'auto',
+  ratio = '',
+  refSize = 'max',
+  guideFirst = false,
+  hasAudios = false,
+} = {}) {
+  const numericDuration = Number(duration);
+  if (!Number.isFinite(numericDuration) || numericDuration < 1 || numericDuration > 20) {
+    throw new Error('duration phải nằm trong khoảng 1–20 giây');
+  }
+  const cleanTask = task === 'ref2va' ? 'ref2va' : 'fl2va';
+  const cleanPrecision = ['auto', 'int8', 'fp8'].includes(precision) ? precision : 'auto';
+  const cleanRefSize = refSize === 'match' ? 'match' : 'max';
+  const selector = 'PYTHON=""; for P in /venv/main/bin/python /opt/conda/bin/python python3; do if command -v "$P" >/dev/null 2>&1 && "$P" -c "import torch" 2>/dev/null; then PYTHON="$P"; break; fi; done; if [ -z "$PYTHON" ]; then if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; fi';
+  const parts = [
+    `"$PYTHON" {runner}`,
+    '--comfyui /workspace/ComfyUI',
+    `--task ${cleanTask}`,
+    '--images {images}',
+    '--prompt {prompt}',
+    `--duration ${numericDuration}`,
+  ];
+  if (turbo) parts.push('--turbo');
+  parts.push(`--precision ${cleanPrecision}`);
+  if (cleanTask === 'ref2va') {
+    parts.push(`--ref-size ${cleanRefSize}`);
+    if (guideFirst) parts.push('--guide-first');
+    if (hasAudios) parts.push('--audios {audios}');
+  }
+  if (/^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(String(ratio || '').trim())) {
+    parts.push(`--ratio ${shellQuote(String(ratio).trim())}`);
+  }
+  parts.push('--output-dir {output_dir}');
+  return `${selector}; ${parts.join(' ')}`;
+}
+
+export function parseDataUrlOrBase64(input, fallbackName = 'image.png') {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const match = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(trimmed);
+    if (match) {
+      const mimeType = match[1].toLowerCase();
+      const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+      const ext = MIME_TO_EXT[mimeType] || '.png';
+      return { buffer, mimeType, originalname: safeName(fallbackName.endsWith(ext) ? fallbackName : `${fallbackName}${ext}`) };
+    }
+    const buffer = Buffer.from(trimmed.replace(/\s+/g, ''), 'base64');
+    return { buffer, mimeType: 'image/png', originalname: safeName(fallbackName) };
+  }
+  if (input && typeof input === 'object' && input.type === 'base64' && typeof input.data === 'string') {
+    const mimeType = String(input.mimeType || 'image/png').toLowerCase();
+    const ext = MIME_TO_EXT[mimeType] || '.png';
+    const rawName = path.basename(input.name || fallbackName);
+    const name = rawName.includes('.') ? rawName : `${rawName}${ext}`;
+    const content = input.data.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
+    return { buffer: Buffer.from(content, 'base64'), mimeType, originalname: safeName(name) };
+  }
+  if (input && typeof input === 'object' && input.type === 'binary' && input.data) {
+    const mimeType = String(input.mimeType || 'image/png').toLowerCase();
+    const ext = MIME_TO_EXT[mimeType] || '.png';
+    const rawName = path.basename(input.name || fallbackName);
+    const name = rawName.includes('.') ? rawName : `${rawName}${ext}`;
+    return { buffer: Buffer.from(input.data), mimeType, originalname: safeName(name) };
+  }
+  throw new Error('Định dạng ảnh input không hợp lệ (hỗ trợ URL, data URI hoặc base64)');
 }

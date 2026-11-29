@@ -6,14 +6,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 
@@ -56,9 +60,21 @@ MODEL_REPLACEMENTS = {
 }
 
 SAGE_WHEEL_REPO = "pixeloven/SageAttention-Wheels"
-DOWNLOAD_WORKERS = 3
+DOWNLOAD_WORKERS = 8
+ARIA2_CONNECTIONS = 16
+ARIA2_MIN_SPLIT = "4M"
 OUTPUT_RESERVE_BYTES = 2 * 2**30
 PENDING_REQUIREMENTS = ".scail2-requirements-pending"
+
+PYTHON_CANDIDATES = (
+    "/venv/main/bin/python",
+    "/opt/conda/bin/python",
+    "/root/miniconda3/bin/python",
+    "/root/anaconda3/bin/python",
+    "/workspace/ComfyUI/venv/bin/python",
+    "/usr/local/bin/python3",
+    "/usr/bin/python3",
+)
 
 MODEL_NODE_TYPES = {
     "CheckpointLoaderSimple",
@@ -77,17 +93,81 @@ CUSTOM_NODES = {
     "ComfyLiterals": "https://github.com/M1kep/ComfyLiterals.git",
 }
 
+_PROGRESS_LOCK = threading.Lock()
+
+
+def emit_progress(percent, stage, eta_seconds=None):
+    payload = {"percent": max(0, min(100, int(round(percent)))), "stage": str(stage)}
+    if eta_seconds is not None and eta_seconds >= 0:
+        payload["eta_seconds"] = int(round(eta_seconds))
+    with _PROGRESS_LOCK:
+        print(f"@@PROGRESS {json.dumps(payload, ensure_ascii=False)}", flush=True)
+
 
 def run(args, cwd=None, env=None):
     print("+", " ".join(map(str, args)), flush=True)
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
-def ensure_repository(url, destination, *, missing):
+def python_has_cuda_torch(python):
+    try:
+        result = subprocess.run(
+            [python, "-c", "import torch; assert torch.cuda.is_available()"],
+            capture_output=True, text=True, timeout=20,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def find_python_with_torch():
+    seen = set()
+    candidates = [sys.executable, *PYTHON_CANDIDATES]
+    for cmd in ("python3", "python"):
+        found = shutil.which(cmd)
+        if found:
+            candidates.append(found)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if not path.exists():
+            continue
+        resolved = str(path.resolve())
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if python_has_cuda_torch(resolved):
+            return resolved
+    return None
+
+
+def reexec_with_torch_python_if_available():
+    if python_has_cuda_torch(sys.executable):
+        return
+    found = find_python_with_torch()
+    if found and Path(found).resolve() != Path(sys.executable).resolve():
+        print(f"Chuyển sang Python đã cài PyTorch CUDA: {found}", flush=True)
+        os.execv(found, [found, *sys.argv])
+
+
+def pip_install(python, *args):
+    if shutil.which("uv"):
+        run(["uv", "pip", "install", "--python", python, *args])
+    else:
+        run([python, "-m", "pip", "install", *args])
+
+
+def sync_repository(url, destination, *, missing):
     pending = destination / PENDING_REQUIREMENTS
     if missing:
         run(["git", "clone", "--depth", "1", url, str(destination)])
         pending.touch()
+
+
+def ensure_repository(url, destination, *, missing):
+    sync_repository(url, destination, missing=missing)
+    pending = destination / PENDING_REQUIREMENTS
     if pending.is_file():
         install_requirements(sys.executable, destination)
         pending.unlink()
@@ -123,7 +203,12 @@ def download(url, destination):
 
 
 def model_cached(destination):
-    return destination.is_file() and destination.stat().st_size > 1024 * 1024
+    return (
+        destination.is_file()
+        and destination.stat().st_size > 1024 * 1024
+        and not destination.with_name(f"{destination.name}.part").exists()
+        and not destination.with_name(f"{destination.name}.part.aria2").exists()
+    )
 
 
 def model_remote_size(url):
@@ -177,14 +262,19 @@ def check_model_disk_space(comfyui, models, output_dir):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise RuntimeError(f"Không xác định được dung lượng model {destination.name}: {error}") from error
         partial = destination.with_suffix(destination.suffix + ".part")
-        partial_bytes = partial.stat().st_size if partial.is_file() else 0
+        if partial.with_suffix(".part.aria2").is_file():
+            partial_bytes = _file_allocated_bytes(partial)
+        else:
+            partial_bytes = partial.stat().st_size if partial.is_file() else 0
         if partial_bytes > size:
             raise RuntimeError(f"File tải dở lớn hơn bản nguồn: {partial}")
-        return destination.parent, size - partial_bytes
+        return destination.parent, max(0, size - partial_bytes)
 
-    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+    total_missing_bytes = 0
+    with ThreadPoolExecutor(max_workers=max(1, min(len(missing), DOWNLOAD_WORKERS))) as pool:
         for directory, remaining in pool.map(bytes_remaining, missing):
             add(directory, remaining)
+            total_missing_bytes += remaining
 
     for path, needed in required.values():
         free = shutil.disk_usage(path).free
@@ -194,6 +284,7 @@ def check_model_disk_space(comfyui, models, output_dir):
                 f"Không đủ dung lượng tại {path}: còn {free / 2**30:.2f} GiB, "
                 f"cần {needed / 2**30:.2f} GiB. Hãy tăng disk trên instance."
             )
+    return total_missing_bytes
 
 
 @contextmanager
@@ -207,26 +298,188 @@ def record_stage(timings, name):
         print(f"Thời gian {name}: {seconds:.3f}s", flush=True)
 
 
+def parse_huggingface_url(url):
+    match = re.match(r"^https?://huggingface\.co/([^/]+/[^/]+)/resolve/([^/]+)/(.+?)(?:\?.*)?$", str(url or ""))
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def hf_xet_available():
+    return (
+        importlib.util.find_spec("huggingface_hub") is not None
+        and importlib.util.find_spec("hf_xet") is not None
+    )
+
+
+def download_with_hf_xet(repo_id, revision, filename, destination, python=sys.executable):
+    stage_dir = destination.parent / f".hf-stage-{destination.name}"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    script = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        "from huggingface_hub import hf_hub_download\n"
+        "repo_id, revision, filename, stage_dir = sys.argv[1:5]\n"
+        "downloaded = hf_hub_download(repo_id=repo_id, filename=filename, revision=revision, local_dir=stage_dir)\n"
+        "print(Path(downloaded).resolve(), flush=True)\n"
+    )
+    env = os.environ.copy()
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
+    env["HF_HUB_DISABLE_XET"] = "0"
+    env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    try:
+        print(f"+ hf_xet (HF_XET_HIGH_PERFORMANCE=1) {repo_id}:{filename}", flush=True)
+        result = subprocess.run(
+            [python, "-c", script, repo_id, revision, filename, str(stage_dir)],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise RuntimeError("hf_hub_download không trả đường dẫn file")
+        downloaded = Path(lines[-1])
+        if not downloaded.is_file() or downloaded.stat().st_size <= 1024 * 1024:
+            raise RuntimeError(f"File tải bằng hf_xet không hợp lệ: {downloaded}")
+        downloaded.replace(destination)
+        return "downloaded"
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def build_download_command(url, partial, use_aria2):
+    if use_aria2:
+        return [
+            "aria2c",
+            "--continue=true",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "--file-allocation=none",
+            f"--max-connection-per-server={ARIA2_CONNECTIONS}",
+            f"--split={ARIA2_CONNECTIONS}",
+            f"--min-split-size={ARIA2_MIN_SPLIT}",
+            "--connect-timeout=10",
+            "--timeout=20",
+            "--lowest-speed-limit=64K",
+            "--max-tries=12",
+            "--retry-wait=2",
+            "--console-log-level=warn",
+            "--summary-interval=15",
+            "--dir", str(partial.parent),
+            "--out", partial.name,
+            url,
+        ]
+    return [
+        "curl", "--fail", "--location", "--retry", "8", "--retry-all-errors",
+        "--connect-timeout", "10", "--speed-limit", "65536", "--speed-time", "25",
+        "--continue-at", "-", "--output", str(partial), url,
+    ]
+
+
 def download_locked(url, destination):
     if model_cached(destination):
         print(f"Đã có, bỏ qua: {destination.name} ({destination.stat().st_size / 2**30:.2f} GiB)", flush=True)
         return "existing"
     partial = destination.with_suffix(destination.suffix + ".part")
-    run([
-        "curl", "--fail", "--location", "--retry", "8", "--retry-all-errors",
-        "--continue-at", "-", "--output", str(partial), url,
-    ])
+    has_aria2_resume = partial.is_file() and partial.with_name(f"{partial.name}.aria2").is_file()
+    hf_parts = parse_huggingface_url(url)
+    if hf_parts and not has_aria2_resume and hf_xet_available():
+        try:
+            return download_with_hf_xet(*hf_parts, destination)
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
+            print(f"hf_xet lỗi cho {destination.name} ({error}); chuyển sang aria2c/curl", flush=True)
+
+    use_aria2 = bool(shutil.which("aria2c"))
+    if use_aria2:
+        try:
+            run(build_download_command(url, partial, use_aria2=True))
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"aria2c lỗi cho {destination.name} ({error}); chuyển sang curl", flush=True)
+            control = partial.with_name(f"{partial.name}.aria2")
+            control.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
+            run(build_download_command(url, partial, use_aria2=False))
+    else:
+        run(build_download_command(url, partial, use_aria2=False))
+
     if partial.stat().st_size <= 1024 * 1024:
         raise RuntimeError(f"File tải về quá nhỏ: {partial}")
     partial.replace(destination)
     return "downloaded"
 
 
-def download_models(comfyui, models):
+def _file_allocated_bytes(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return 0
+    blocks = getattr(stat, "st_blocks", 0)
+    if blocks > 0:
+        return min(stat.st_size, blocks * 512)
+    return stat.st_size
+
+
+def _measure_pending_download_bytes(comfyui, pending_names, models):
+    total = 0
+    for name in pending_names:
+        directory, _url = models[name]
+        parent = comfyui / "models" / directory
+        destination = parent / name
+        if destination.is_file():
+            total += destination.stat().st_size
+            continue
+        partial = parent / f"{name}.part"
+        if partial.is_file():
+            total += _file_allocated_bytes(partial)
+        stage_dir = parent / f".hf-stage-{name}"
+        if stage_dir.is_dir():
+            for child in stage_dir.rglob("*"):
+                if child.is_file() and child.parent.name != ".locks":
+                    total += _file_allocated_bytes(child)
+    return total
+
+
+def download_models(comfyui, models, expected_bytes=0):
+    total = len(models)
+    completed = 0
+    pending_names = [
+        name for name, (directory, _url) in models.items()
+        if not model_cached(comfyui / "models" / directory / name)
+    ]
+    stop_monitor = threading.Event()
+
+    def monitor_progress():
+        started = time.monotonic()
+        last_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+        last_time = started
+        while not stop_monitor.wait(5.0):
+            now_time = time.monotonic()
+            now_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+            dt = max(0.1, now_time - last_time)
+            elapsed = max(0.1, now_time - started)
+            inst_mb_s = max(0.0, (now_bytes - last_bytes) / dt / (1024 * 1024))
+            avg_mb_s = max(0.0, now_bytes / elapsed / (1024 * 1024))
+            last_bytes, last_time = now_bytes, now_time
+            if expected_bytes > 0:
+                ratio = min(0.99, now_bytes / expected_bytes)
+                percent = 22 + round(ratio * 68)
+                eta = int((expected_bytes - now_bytes) / (avg_mb_s * 1024 * 1024)) if avg_mb_s > 0.1 else None
+                stage = (
+                    f"Đang tải SCAIL2 {now_bytes / 2**30:.1f}/{expected_bytes / 2**30:.1f} GiB "
+                    f"· {inst_mb_s:.1f} MB/s"
+                )
+            else:
+                percent = 22 + round(completed / max(total, 1) * 68)
+                eta = None
+                stage = f"Đang tải SCAIL2 {now_bytes / 2**30:.1f} GiB · {inst_mb_s:.1f} MB/s"
+            emit_progress(percent, stage, eta_seconds=eta)
+
     def install_model(item):
+        nonlocal completed
         name, (directory, url) = item
         destination = comfyui / "models" / directory / name
         state = download(url, destination)
+        completed += 1
+        emit_progress(22 + round(completed / max(total, 1) * 68), f"Model {completed}/{total}: {name}")
         return {
             "name": name, "directory": directory, "path": str(destination),
             "bytes": destination.stat().st_size, "state": state, "url": url,
@@ -234,15 +487,31 @@ def download_models(comfyui, models):
 
     # Start the main checkpoint immediately so smaller files can finish alongside it.
     ordered = sorted(models.items(), key=lambda item: item[1][0] != "diffusion_models")
-    print(f"Kiểm tra và tải model (tối đa {DOWNLOAD_WORKERS} lượt đồng thời)", flush=True)
-    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-        return list(pool.map(install_model, ordered))
+    workers = max(1, min(total, DOWNLOAD_WORKERS))
+    use_hf_xet = hf_xet_available()
+    if use_hf_xet:
+        downloader = f"hf_xet (HF_XET_HIGH_PERFORMANCE=1) + fallback aria2c x{ARIA2_CONNECTIONS}"
+    elif shutil.which("aria2c"):
+        downloader = f"aria2c x{ARIA2_CONNECTIONS}"
+    else:
+        downloader = "curl"
+    print(f"Tải song song {total} model SCAIL2 ({workers} file đồng thời · {downloader})", flush=True)
+    monitor_thread = threading.Thread(target=monitor_progress, daemon=True) if pending_names else None
+    if monitor_thread is not None:
+        monitor_thread.start()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(install_model, ordered))
+    finally:
+        stop_monitor.set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=1.0)
 
 
 def install_requirements(python, directory):
     requirements = directory / "requirements.txt"
     if requirements.is_file():
-        run([python, "-m", "pip", "install", "-r", str(requirements)])
+        pip_install(python, "-r", str(requirements))
 
 
 def comfy_executable():
@@ -258,6 +527,63 @@ def environment_files_ready(comfyui):
         and comfy_executable()
         and shutil.which("ffmpeg")
     )
+
+
+def ensure_system_tools():
+    missing = [tool for tool in ("ffmpeg", "aria2c") if not shutil.which(tool)]
+    if not missing:
+        return
+    if shutil.which("apt-get") and os.geteuid() == 0:
+        print(f"Cài nhanh công cụ hệ thống: {', '.join(missing)}", flush=True)
+        try:
+            run(["apt-get", "update"])
+            run(["apt-get", "install", "-y", *(("ffmpeg" if t == "ffmpeg" else "aria2") for t in missing)])
+        except subprocess.SubprocessError as error:
+            if not shutil.which("ffmpeg"):
+                raise RuntimeError(f"Không cài được ffmpeg: {error}") from error
+            print(f"Không cài được aria2c ({error}); sẽ dùng curl fallback", flush=True)
+        return
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("Không tìm thấy ffmpeg; hãy dùng GPU image có ffmpeg hoặc quyền root để cài")
+
+
+def ensure_ffmpeg():
+    ensure_system_tools()
+
+
+def _clone_all_repositories(comfyui):
+    custom_root = comfyui / "custom_nodes"
+    custom_root.mkdir(parents=True, exist_ok=True)
+    repos = [
+        ("https://github.com/Comfy-Org/ComfyUI.git", comfyui, not (comfyui / "main.py").is_file()),
+        *[
+            (url, custom_root / name, not (custom_root / name).is_dir())
+            for name, url in CUSTOM_NODES.items()
+        ],
+    ]
+    missing_repos = [item for item in repos if item[2]]
+    if not missing_repos:
+        return
+    with ThreadPoolExecutor(max_workers=min(len(missing_repos), 6)) as pool:
+        list(pool.map(lambda item: sync_repository(item[0], item[1], missing=item[2]), missing_repos))
+
+
+def _install_pending_python_packages(comfyui):
+    if not comfy_executable():
+        pip_install(sys.executable, "comfy-cli>=1.24,<2")
+
+    repositories = [comfyui, *(comfyui / "custom_nodes" / name for name in CUSTOM_NODES)]
+    pending_repos = [repo for repo in repositories if (repo / PENDING_REQUIREMENTS).is_file()]
+    req_args = []
+    for repo in pending_repos:
+        req = repo / "requirements.txt"
+        if req.is_file():
+            req_args.extend(["-r", str(req)])
+    if req_args:
+        pip_install(sys.executable, *req_args)
+    for repo in pending_repos:
+        (repo / PENDING_REQUIREMENTS).unlink(missing_ok=True)
+    return bool(pending_repos)
 
 
 def ensure_environment(comfyui, timings=None):
@@ -280,7 +606,7 @@ def ensure_environment(comfyui, timings=None):
             )
             ensure_ffmpeg()
             if not comfy_executable():
-                run([sys.executable, "-m", "pip", "install", "comfy-cli>=1.24,<2"])
+                pip_install(sys.executable, "comfy-cli>=1.24,<2")
 
             custom_root = comfyui / "custom_nodes"
             custom_root.mkdir(parents=True, exist_ok=True)
@@ -297,22 +623,51 @@ def ensure_environment(comfyui, timings=None):
 
 
 def install_models(comfyui, models, output_dir, timings):
-    ensure_environment(comfyui, timings)
-    with record_stage(timings, "disk_check"):
-        check_model_disk_space(comfyui, models, output_dir)
-    with record_stage(timings, "model_download"):
-        return download_models(comfyui, models)
+    reexec_with_torch_python_if_available()
+    comfyui.parent.mkdir(parents=True, exist_ok=True)
+    with (comfyui.parent / f".{comfyui.name}-scail2-setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        emit_progress(10, "Kiểm tra song song công cụ & clone ComfyUI + 5 custom nodes")
+        need_tools_or_repos = not (environment_files_ready(comfyui) and shutil.which("aria2c"))
+        if need_tools_or_repos:
+            with record_stage(timings, "dependencies_git"):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    tools_future = pool.submit(ensure_system_tools)
+                    repos_future = pool.submit(_clone_all_repositories, comfyui)
+                    tools_future.result()
+                    repos_future.result()
 
+        emit_progress(16, f"Kiểm tra ổ đĩa trước khi cài SageAttention & tải {len(models)} model")
+        with record_stage(timings, "disk_check"):
+            missing_bytes = check_model_disk_space(comfyui, models, output_dir) or 0
 
-def ensure_ffmpeg():
-    if shutil.which("ffmpeg"):
-        return
-    if shutil.which("apt-get") and os.geteuid() == 0:
-        print("Cài FFmpeg để chuẩn hóa driving video", flush=True)
-        run(["apt-get", "update"])
-        run(["apt-get", "install", "-y", "ffmpeg"])
-        return
-    raise RuntimeError("Không tìm thấy ffmpeg; hãy dùng GPU image có ffmpeg hoặc quyền root để cài")
+        def run_python_and_sage():
+            ran_deps = False
+            if not environment_files_ready(comfyui):
+                with record_stage(timings, "dependencies_pip"):
+                    ran_deps = _install_pending_python_packages(comfyui)
+            emit_progress(18, "Cài & kiểm tra SageAttention song song lúc tải model")
+            with record_stage(timings, "sageattention"):
+                install_sageattention(sys.executable)
+            if ran_deps:
+                with record_stage(timings, "sageattention_recheck"):
+                    if not sageattention_ready(sys.executable):
+                        raise RuntimeError(
+                            "Dừng setup: kernel SageAttention không còn chạy sau khi cài dependencies. "
+                            "Hãy chọn instance khác."
+                        )
+
+        def run_download_track():
+            with record_stage(timings, "model_download"):
+                if missing_bytes > 0:
+                    return download_models(comfyui, models, expected_bytes=missing_bytes)
+                return download_models(comfyui, models)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            python_future = pool.submit(run_python_and_sage)
+            download_future = pool.submit(run_download_track)
+            python_future.result()
+            return download_future.result()
 
 
 SAGE_KERNEL_CHECK = """
@@ -380,22 +735,48 @@ print(json.dumps({
     return f"sageattention-2.2.0+cu{cuda}.torch{info['torch']}.sm{info['sm']}-{tag}-{tag}-linux_x86_64.whl"
 
 
+def find_sage_wheel_from_releases_html(filename):
+    with urlopen(f"https://github.com/{SAGE_WHEEL_REPO}/releases.atom", timeout=15) as response:
+        atom = response.read().decode("utf-8", errors="replace")
+    tags = re.findall(rf"/{re.escape(SAGE_WHEEL_REPO)}/releases/tag/([^\"<\s]+)", atom)
+    for tag in dict.fromkeys(tags):
+        assets_url = f"https://github.com/{SAGE_WHEEL_REPO}/releases/expanded_assets/{tag}"
+        with urlopen(assets_url, timeout=15) as response:
+            html = response.read().decode("utf-8", errors="replace")
+        pattern = rf"/{re.escape(SAGE_WHEEL_REPO)}/releases/download/{re.escape(tag)}/{re.escape(filename)}"
+        if re.search(pattern, html):
+            return f"https://github.com/{SAGE_WHEEL_REPO}/releases/download/{tag}/{filename}", None
+    raise RuntimeError(f"Không tìm thấy wheel đã phát hành đúng cấu hình: {filename}")
+
+
 def find_sage_wheel(filename):
     api = f"https://api.github.com/repos/{SAGE_WHEEL_REPO}/releases?per_page=30"
-    with urlopen(api, timeout=15) as response:
-        releases = json.load(response)
-    prefix = f"https://github.com/{SAGE_WHEEL_REPO}/releases/download/"
-    for release in releases:
-        if release.get("draft") or release.get("prerelease"):
-            continue
-        for asset in release.get("assets", []):
-            if asset.get("name") != filename:
+    try:
+        with urlopen(api, timeout=15) as response:
+            releases = json.load(response)
+        prefix = f"https://github.com/{SAGE_WHEEL_REPO}/releases/download/"
+        for release in releases:
+            if release.get("draft") or release.get("prerelease"):
                 continue
-            url = asset.get("browser_download_url") or ""
-            digest = asset.get("digest") or ""
-            if url.startswith(prefix) and digest.startswith("sha256:") and len(digest) == 71:
-                return url, digest.removeprefix("sha256:")
+            for asset in release.get("assets", []):
+                if asset.get("name") != filename:
+                    continue
+                url = asset.get("browser_download_url") or ""
+                digest = asset.get("digest") or ""
+                if url.startswith(prefix) and digest.startswith("sha256:") and len(digest) == 71:
+                    return url, digest.removeprefix("sha256:")
+    except (HTTPError, URLError, json.JSONDecodeError) as error:
+        print(f"GitHub API wheel lookup fallback sang Atom/HTML ({error})", flush=True)
+        return find_sage_wheel_from_releases_html(filename)
     raise RuntimeError(f"Không tìm thấy wheel đã phát hành đúng cấu hình: {filename}")
+
+
+def find_nvcc():
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        return nvcc
+    cuda_nvcc = Path("/usr/local/cuda/bin/nvcc")
+    return str(cuda_nvcc) if cuda_nvcc.is_file() else None
 
 
 def install_sageattention(python):
@@ -403,6 +784,7 @@ def install_sageattention(python):
         print("SageAttention đã vượt qua kiểm tra kernel GPU; dùng bản đang cài", flush=True)
         return
 
+    wheel_error = None
     try:
         filename = sage_wheel_name(python)
         url, sha256 = find_sage_wheel(filename)
@@ -411,7 +793,7 @@ def install_sageattention(python):
             staging = Path(temporary) / "probe"
             run(["curl", "--fail", "--location", "--connect-timeout", "10",
                  "--max-time", "90", "--output", str(wheel), url])
-            if hashlib.sha256(wheel.read_bytes()).hexdigest() != sha256:
+            if sha256 is not None and hashlib.sha256(wheel.read_bytes()).hexdigest() != sha256:
                 raise RuntimeError("SHA-256 của wheel không khớp metadata phát hành")
             pip = [python, "-m", "pip", "install", "--no-index", "--no-deps"]
             run([*pip, "--target", str(staging), str(wheel)])
@@ -421,10 +803,40 @@ def install_sageattention(python):
             if not sageattention_ready(python):
                 raise RuntimeError(f"Kernel không chạy sau khi cài wheel: {filename}")
         print(f"Đã cài và kiểm tra SageAttention từ wheel: {filename}", flush=True)
+        return
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             print(error.stderr.strip(), flush=True)
-        raise RuntimeError(f"Dừng setup SageAttention. Hãy chọn instance khác. {error}") from error
+        wheel_error = error
+        print(f"Không cài được wheel SageAttention dựng sẵn ({error})", flush=True)
+
+    nvcc = find_nvcc()
+    if nvcc:
+        print(f"Thử build SageAttention 2.x từ GitHub source với {nvcc}...", flush=True)
+        try:
+            probe_out = subprocess.run(
+                [python, "-c", "import json, torch; print(json.dumps(list(torch.cuda.get_device_capability())))"],
+                check=True, capture_output=True, text=True, timeout=20,
+            ).stdout
+            cap = json.loads(probe_out)
+            arch = f"{cap[0]}.{cap[1]}" if len(cap) >= 2 and cap[0] else "8.6"
+            env = os.environ.copy()
+            env["CUDA_HOME"] = str(Path(nvcc).resolve().parent.parent)
+            env["TORCH_CUDA_ARCH_LIST"] = arch
+            env["MAX_JOBS"] = str(min(8, os.cpu_count() or 4))
+            # PyTorch 2.10+ ATen/c10 headers use C++20 concepts (`requires`), overriding setup.py's -std=c++17.
+            env["CXX_APPEND_FLAGS"] = f"{env.get('CXX_APPEND_FLAGS', '')} -std=c++20".strip()
+            env["NVCC_APPEND_FLAGS"] = f"{env.get('NVCC_APPEND_FLAGS', '')} -std=c++20".strip()
+            pip_install(python, "packaging", "setuptools", "wheel", "ninja")
+            run([python, "-m", "pip", "install", "--no-build-isolation", "git+https://github.com/thu-ml/SageAttention.git"], env=env)
+            if sageattention_ready(python):
+                print(f"Đã build & kiểm tra SageAttention thành công (arch {arch})", flush=True)
+                return
+        except (OSError, ValueError, subprocess.SubprocessError) as build_error:
+            wheel_error = build_error
+            print(f"Build SageAttention thất bại ({build_error})", flush=True)
+
+    raise RuntimeError(f"Dừng setup SageAttention. Hãy chọn instance khác. {wheel_error}") from wheel_error
 
 
 def parse_args():
@@ -436,6 +848,7 @@ def parse_args():
 
 
 def main():
+    reexec_with_torch_python_if_available()
     args = parse_args()
     comfyui = Path(args.comfyui).expanduser().resolve()
     workflow = Path(args.workflow).resolve()
@@ -457,6 +870,7 @@ def main():
     }
     report_path = output_dir / "install-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    emit_progress(100, f"Hoàn tất cài workflow {workflow.name}", eta_seconds=0)
     print(f"Hoàn tất cài workflow {workflow.name}: {len(results)} model", flush=True)
     print(f"Báo cáo: {report_path}", flush=True)
 

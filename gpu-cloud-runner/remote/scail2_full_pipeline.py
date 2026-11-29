@@ -63,6 +63,7 @@ def parse_args():
 
 
 def main():
+    installer.reexec_with_torch_python_if_available()
     args = parse_args()
     comfyui = Path(args.comfyui).expanduser().resolve()
     workflow = Path(args.workflow).resolve()
@@ -75,6 +76,7 @@ def main():
         (output_dir / "install-report.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
         )
+        installer.emit_progress(100, f"Hoàn tất cài SCAIL2 Fast FP16: {len(models)} model", eta_seconds=0)
         print(f"Hoàn tất cài SCAIL2 Fast FP16: {len(models)} model", flush=True)
         return
 

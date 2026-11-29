@@ -7,10 +7,14 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import {
+  buildMiniMaxH3CommandTemplate,
   createLineReader,
   expandCommand,
+  normalizeVideoApiModel,
   parseAigcProgressLine,
+  parseDataUrlOrBase64,
   parseSshCommand,
+  pickPrimaryVideoOutput,
   safeName,
   shellQuote,
   validateRemoteBase,
@@ -36,18 +40,56 @@ const scail2FullWorkflowPath = path.resolve(rootDir, '..', scail2FullWorkflowFil
 const scail2FullPipelinePath = path.join(rootDir, 'remote', 'scail2_full_pipeline.py');
 const scail2RunPresets = ['scail2_run', 'scail2_run_20s', 'scail2_full'];
 const scail2InstallPresets = ['scail2_install', 'scail2_full_install'];
+const minimaxH3InstallerPath = path.join(rootDir, 'remote', 'minimax_h3_installer.py');
+const minimaxH3PipelinePath = path.join(rootDir, 'remote', 'minimax_h3_pipeline.py');
+const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
+const minimaxH3Ref2vaPresets = ['minimax_h3_ref2va', 'minimax_h3_ref2va_turbo'];
+const minimaxH3RunPresets = [...minimaxH3Fl2vaPresets, ...minimaxH3Ref2vaPresets];
+const minimaxH3InstallPresets = ['minimax_h3_install', 'minimax_h3_install_all'];
 await fsp.mkdir(outputRoot, { recursive: true });
 await fsp.mkdir(tempRoot, { recursive: true });
 
 const app = express();
 const jobs = new Map();
+const runnerConfigPath = path.join(tempRoot, 'runner-config.json');
 const upload = multer({
   dest: tempRoot,
   limits: { fileSize: 2 * 1024 * 1024 * 1024, files: 20 },
 });
 
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+app.use('/api/v1', express.json({ limit: '64mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(rootDir, 'public')));
+
+async function loadRunnerConfig() {
+  try {
+    const raw = await fsp.readFile(runnerConfigPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      sshCommand: typeof parsed.sshCommand === 'string' ? parsed.sshCommand : '',
+      remoteBase: typeof parsed.remoteBase === 'string' ? parsed.remoteBase : '/workspace/gpu-jobs',
+    };
+  } catch {
+    return { sshCommand: '', remoteBase: '/workspace/gpu-jobs' };
+  }
+}
+
+async function saveRunnerConfig(patch) {
+  const current = await loadRunnerConfig();
+  const next = {
+    sshCommand: patch.sshCommand !== undefined ? String(patch.sshCommand).trim() : current.sshCommand,
+    remoteBase: patch.remoteBase !== undefined ? String(patch.remoteBase).trim() : current.remoteBase,
+  };
+  await fsp.writeFile(runnerConfigPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  return next;
+}
 
 const STATUS_PROGRESS = {
   queued: [2, 'Đang xếp hàng'],
@@ -61,15 +103,22 @@ const STATUS_PROGRESS = {
 };
 
 function publicJob(job) {
+  const videoFile = pickPrimaryVideoOutput(job.outputs);
+  const videoUrl = videoFile
+    ? `/api/jobs/${encodeURIComponent(job.id)}/files/${videoFile.split('/').map(encodeURIComponent).join('/')}`
+    : null;
   return {
     id: job.id,
     status: job.status,
+    preset: job.preset,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     remoteJobDir: job.remoteJobDir,
     error: job.error,
     progress: job.progress || { percent: 0, stage: 'Chờ chạy', etaSeconds: null, updatedAt: job.updatedAt },
     outputs: job.outputs,
+    videoFile,
+    videoUrl,
     logs: job.logs.slice(-500),
   };
 }
@@ -139,21 +188,26 @@ function scpArgs(config) {
   return args;
 }
 
-function runProcess(program, args, onStdout = () => {}, onStderr = () => {}) {
+function runProcess(program, args, onStdout = () => { }, onStderr = () => { }, job = null) {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (job) job.activeChild = child;
     child.stdout.on('data', (data) => onStdout(data.toString()));
     child.stderr.on('data', (data) => onStderr(data.toString()));
-    child.once('error', reject);
+    child.once('error', (err) => {
+      if (job && job.activeChild === child) job.activeChild = null;
+      reject(err);
+    });
     child.once('close', (code, signal) => {
+      if (job && job.activeChild === child) job.activeChild = null;
       resolve({ code: code ?? 1, signal });
     });
   });
 }
 
-function execRemote(config, command, onStdout = () => {}, onStderr = () => {}) {
+function execRemote(config, command, onStdout = () => { }, onStderr = () => { }, job = null) {
   const target = `${config.username}@${config.host}`;
-  return runProcess('ssh', [...sshArgs(config), target, command], onStdout, onStderr);
+  return runProcess('ssh', [...sshArgs(config), target, command], onStdout, onStderr, job);
 }
 
 async function execRemoteJob(job, command) {
@@ -171,6 +225,7 @@ async function execRemoteJob(job, command) {
     command,
     (chunk) => stdoutReader.push(chunk),
     (chunk) => stderrReader.push(chunk),
+    job,
   );
   stdoutReader.flush();
   stderrReader.flush();
@@ -180,7 +235,7 @@ async function execRemoteJob(job, command) {
 async function uploadFile(config, localPath, remotePath) {
   let stderr = '';
   const target = `${config.username}@${config.host}:${remotePath}`;
-  const result = await runProcess('scp', [...scpArgs(config), localPath, target], () => {}, (chunk) => { stderr += chunk; });
+  const result = await runProcess('scp', [...scpArgs(config), localPath, target], () => { }, (chunk) => { stderr += chunk; });
   if (result.code !== 0) throw new Error(`SCP upload thất bại: ${stderr.trim() || `exit ${result.code}`}`);
 }
 
@@ -206,7 +261,7 @@ async function downloadDirectory(config, remoteDir, localDir) {
   let stderr = '';
   const target = `${config.username}@${config.host}:${remoteDir}/.`;
   const startedAt = Date.now();
-  const result = await runProcess('scp', ['-r', ...scpArgs(config), target, localDir], () => {}, (chunk) => { stderr += chunk; });
+  const result = await runProcess('scp', ['-r', ...scpArgs(config), target, localDir], () => { }, (chunk) => { stderr += chunk; });
   if (result.code !== 0) throw new Error(`SCP download thất bại: ${stderr.trim() || `exit ${result.code}`}`);
   const outputs = await listLocalOutputs(localDir);
   const bytes = outputs.reduce((total, file) => total + file.size, 0);
@@ -214,9 +269,13 @@ async function downloadDirectory(config, remoteDir, localDir) {
   return { outputs, bytes, seconds };
 }
 
-function sshConfigFromBody(body) {
-  if (body.sshCommand?.trim()) {
-    const parsed = parseSshCommand(body.sshCommand);
+function resolveSshCommandText(body, savedConfig) {
+  return (body?.sshCommand && String(body.sshCommand).trim()) || savedConfig?.sshCommand || '';
+}
+
+function sshConfigFromCommandText(sshCommand) {
+  if (sshCommand?.trim()) {
+    const parsed = parseSshCommand(sshCommand);
     let identityFile = parsed.identityFile;
 
     if (identityFile.startsWith('~/')) identityFile = path.join(os.homedir(), identityFile.slice(2));
@@ -227,12 +286,99 @@ function sshConfigFromBody(body) {
     return { ...parsed, identityPath: '' };
   }
 
-  throw new Error('Cần paste nguyên lệnh SSH direct');
+  throw new Error('Cần paste nguyên lệnh SSH direct (hoặc lưu trước trong GPU Cloud Runner UI)');
 }
+
+function sshConfigFromBody(body, savedConfig = null) {
+  return sshConfigFromCommandText(resolveSshCommandText(body, savedConfig));
+}
+
+function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, prompt, files, imageTempNames, audioTempNames = new Set() }) {
+  const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const job = {
+    id,
+    status: 'queued',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    ssh,
+    remoteBase,
+    remoteJobDir: `${remoteBase}/${id}`,
+    preset,
+    cleanAigc: Boolean(cleanAigc),
+    commandTemplate,
+    prompt: prompt || '',
+    files,
+    imageTempNames,
+    audioTempNames,
+    activeChild: null,
+    cancelled: false,
+    logs: [],
+    listeners: new Set(),
+    progress: { percent: 2, stage: 'Đang xếp hàng', etaSeconds: null, updatedAt: new Date().toISOString() },
+    outputs: [],
+    error: null,
+  };
+  jobs.set(id, job);
+  void runJob(job);
+  return job;
+}
+
+async function materializeApiImage(input, fallbackName) {
+  const extFromUrl = (raw) => {
+    const clean = String(raw || '').split('?')[0].split('#')[0];
+    const ext = path.extname(clean).toLowerCase();
+    return ext && /^\.[a-z0-9]{2,5}$/.test(ext) ? ext : (path.extname(fallbackName) || '.png');
+  };
+  let decoded;
+  if (typeof input === 'string' && /^https?:\/\//i.test(input.trim())) {
+    const response = await fetch(input.trim());
+    if (!response.ok) throw new Error(`Không tải được ảnh tham chiếu từ URL: HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    decoded = { buffer, originalname: safeName(`${path.parse(fallbackName).name}${extFromUrl(input)}`) };
+  } else if (input && typeof input === 'object' && input.type === 'url' && typeof input.url === 'string') {
+    const response = await fetch(input.url);
+    if (!response.ok) throw new Error(`Không tải được ảnh tham chiếu từ URL: HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const name = input.name ? safeName(path.basename(input.name)) : safeName(`${path.parse(fallbackName).name}${extFromUrl(input.url)}`);
+    decoded = { buffer, originalname: name };
+  } else {
+    decoded = parseDataUrlOrBase64(input, fallbackName);
+  }
+  if (!decoded.buffer.length) throw new Error('Ảnh tham chiếu trống');
+  const filename = `api-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}-${decoded.originalname}`;
+  const filePath = path.join(tempRoot, filename);
+  await fsp.writeFile(filePath, decoded.buffer);
+  return {
+    path: filePath,
+    filename,
+    originalname: decoded.originalname,
+    size: decoded.buffer.length,
+  };
+}
+
+app.get('/api/config', async (_req, res) => {
+  const config = await loadRunnerConfig();
+  res.json({ ...config, configured: Boolean(config.sshCommand) });
+});
+
+app.post('/api/config', async (req, res) => {
+  try {
+    const current = await loadRunnerConfig();
+    const sshCommand = resolveSshCommandText(req.body, current);
+    if (sshCommand) sshConfigFromCommandText(sshCommand);
+    const remoteBase = validateRemoteBase(req.body.remoteBase || current.remoteBase || '/workspace/gpu-jobs');
+    const saved = await saveRunnerConfig({ sshCommand, remoteBase });
+    res.json({ ok: true, ...saved, configured: Boolean(saved.sshCommand) });
+  } catch (error) {
+    res.status(400).json({ ok: false, error: error.message });
+  }
+});
 
 app.post('/api/ssh/test', async (req, res) => {
   try {
-    const config = sshConfigFromBody(req.body);
+    const saved = await loadRunnerConfig();
+    const sshCommand = resolveSshCommandText(req.body, saved);
+    const config = sshConfigFromCommandText(sshCommand);
     let details = '';
     let stderr = '';
     const result = await execRemote(
@@ -242,20 +388,150 @@ app.post('/api/ssh/test', async (req, res) => {
       (chunk) => { stderr += chunk; },
     );
     if (result.code !== 0) throw new Error(stderr.trim() || `SSH exit ${result.code}`);
+    await saveRunnerConfig({ sshCommand });
     res.json({ ok: true, message: `Direct SSH qua system route thành công · ${details.trim()}` });
   } catch (error) {
     res.status(400).json({ ok: false, error: error.message });
   }
 });
 
+app.get('/api/v1/models', (_req, res) => {
+  const flCapabilities = {
+    mode: ['text', 'singleImage', 'endFrameOptional', 'startFrameOptional', 'startEndRequired'],
+    audio: true,
+    durationResolutionMap: [{ duration: [5, 7, 8, 10, 12, 15], resolution: ['768p'] }],
+  };
+  const refCapabilities = {
+    mode: ['imageReference:9', 'audioReference:3', 'text'],
+    audio: true,
+    durationResolutionMap: [{ duration: [5, 7, 8, 10, 12, 15], resolution: ['768p'] }],
+  };
+  res.json({
+    data: [
+      { id: 'minimax-h3-fl2va-turbo', label: 'MiniMax H3 FL2VA · Turbo (8 steps + Audio)', type: 'video', modelInfo: flCapabilities },
+      { id: 'minimax-h3-fl2va', label: 'MiniMax H3 FL2VA · Standard (20 steps + Audio)', type: 'video', modelInfo: flCapabilities },
+      { id: 'minimax-h3-ref2va-turbo', label: 'MiniMax H3 Ref2VA · Turbo (4 steps · Khoá nhân vật)', type: 'video', modelInfo: refCapabilities },
+      { id: 'minimax-h3-ref2va', label: 'MiniMax H3 Ref2VA · Standard (20 steps · Khoá nhân vật)', type: 'video', modelInfo: refCapabilities },
+    ],
+  });
+});
+
+app.post('/api/v1/video/generations', async (req, res) => {
+  const uploaded = [];
+  try {
+    const savedConfig = await loadRunnerConfig();
+    const sshCommand = resolveSshCommandText(req.body, savedConfig);
+    const ssh = sshConfigFromCommandText(sshCommand);
+    const remoteBase = validateRemoteBase(req.body?.remoteBase || savedConfig.remoteBase || `/home/${ssh.username}/gpu-jobs`);
+    const prompt = String(req.body?.prompt || '').trim();
+    const { preset, task, turbo, modelId } = normalizeVideoApiModel(req.body?.model);
+    const duration = req.body?.duration ?? 7;
+    const precision = req.body?.precision ?? 'auto';
+    const ratio = req.body?.ratio ?? '';
+    const refSize = req.body?.refSize ?? 'max';
+    const guideFirst = req.body?.guideFirst === true || req.body?.guideFirst === 'true';
+    const rawAudios = Array.isArray(req.body?.audios) ? req.body.audios : [];
+    if (rawAudios.length && task !== 'ref2va') {
+      throw new Error('Chỉ model Ref2VA mới hỗ trợ audio tham chiếu khoá giọng (<Audio 1..3>)');
+    }
+    if (rawAudios.length > 3) {
+      throw new Error('MiniMax H3 Ref2VA chỉ nhận tối đa 3 audio khoá giọng (<Audio 1..3>)');
+    }
+    const commandTemplate = buildMiniMaxH3CommandTemplate({
+      task,
+      duration,
+      turbo,
+      precision,
+      ratio,
+      refSize,
+      guideFirst,
+      hasAudios: rawAudios.length > 0,
+    });
+
+    const frameInputs = [];
+    const maxImages = task === 'ref2va' ? 9 : 2;
+    if (task === 'ref2va') {
+      if (Array.isArray(req.body?.images)) {
+        if (req.body.images.length > maxImages) {
+          throw new Error(`MiniMax H3 Ref2VA chỉ nhận tối đa ${maxImages} ảnh tham chiếu`);
+        }
+        for (const [idx, item] of req.body.images.entries()) {
+          frameInputs.push([`ref_${idx}.png`, item]);
+        }
+      } else {
+        if (req.body?.firstFrame) frameInputs.push(['ref_0.png', req.body.firstFrame]);
+        if (req.body?.lastFrame) frameInputs.push(['ref_1.png', req.body.lastFrame]);
+      }
+    } else {
+      if (req.body?.firstFrame) frameInputs.push(['first_frame.png', req.body.firstFrame]);
+      if (req.body?.lastFrame) frameInputs.push(['last_frame.png', req.body.lastFrame]);
+      if (!frameInputs.length && Array.isArray(req.body?.images)) {
+        if (req.body.images.length > maxImages) {
+          throw new Error('MiniMax H3 FL2VA chỉ nhận tối đa 2 ảnh (First Frame và Last Frame)');
+        }
+        for (const [idx, item] of req.body.images.entries()) {
+          frameInputs.push([idx === 0 ? 'first_frame.png' : 'last_frame.png', item]);
+        }
+      }
+    }
+    if (!frameInputs.length && !prompt) {
+      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh (T2VA)');
+    }
+    const imageTempNames = new Set();
+    const audioTempNames = new Set();
+    for (const [fallbackName, item] of frameInputs) {
+      const materialized = await materializeApiImage(item, fallbackName);
+      uploaded.push(materialized);
+      imageTempNames.add(materialized.filename);
+    }
+    for (const [idx, item] of rawAudios.entries()) {
+      const materialized = await materializeApiImage(item, `voice_${idx}.wav`);
+      uploaded.push(materialized);
+      audioTempNames.add(materialized.filename);
+    }
+
+    await saveRunnerConfig({ sshCommand, remoteBase });
+    const job = createJobRecord({
+      ssh,
+      remoteBase,
+      preset,
+      cleanAigc: req.body?.cleanAigc === true || req.body?.cleanAigc === 'true',
+      commandTemplate,
+      prompt,
+      files: uploaded,
+      imageTempNames,
+      audioTempNames,
+    });
+    res.status(202).json({
+      id: job.id,
+      model: modelId,
+      status: job.status,
+      statusUrl: `/api/jobs/${job.id}`,
+      eventsUrl: `/api/jobs/${job.id}/events`,
+      job: publicJob(job),
+    });
+  } catch (error) {
+    await Promise.all(uploaded.map((file) => fsp.rm(file.path, { force: true })));
+    res.status(400).json({ error: error.message });
+  }
+});
+
 app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: 'videos', maxCount: 10 }]), async (req, res) => {
   const uploaded = [...(req.files?.images || []), ...(req.files?.videos || [])];
   try {
-    const ssh = sshConfigFromBody(req.body);
-    const remoteBase = validateRemoteBase(req.body.remoteBase || `/home/${ssh.username}/gpu-jobs`);
+    const savedConfig = await loadRunnerConfig();
+    const sshCommand = resolveSshCommandText(req.body, savedConfig);
+    const ssh = sshConfigFromCommandText(sshCommand);
+    const remoteBase = validateRemoteBase(req.body.remoteBase || savedConfig.remoteBase || `/home/${ssh.username}/gpu-jobs`);
     const requestedPreset = req.body.preset === 'scail2' ? 'scail2_install' : req.body.preset;
     const standaloneCleaner = aigcProfiles.has(requestedPreset);
-    const preset = standaloneCleaner || ['rvm', ...scail2InstallPresets, ...scail2RunPresets].includes(requestedPreset)
+    const preset = standaloneCleaner || [
+      'rvm',
+      ...scail2InstallPresets,
+      ...scail2RunPresets,
+      ...minimaxH3InstallPresets,
+      ...minimaxH3RunPresets,
+    ].includes(requestedPreset)
       ? requestedPreset
       : 'custom';
     const commandTemplate = standaloneCleaner ? '' : req.body.command?.trim();
@@ -267,36 +543,41 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     } else if (!commandTemplate) {
       throw new Error('Cần nhập command chạy model');
     }
-    if (!uploaded.length && !scail2InstallPresets.includes(preset)) throw new Error('Cần chọn ít nhất một ảnh hoặc video reference');
-    if (uploaded.length && preset === 'scail2_full_install') throw new Error('Preset chỉ cài FP16 không nhận ảnh hoặc video');
+    const installOnly = [...scail2InstallPresets, ...minimaxH3InstallPresets].includes(preset);
+    const isMiniMaxRun = minimaxH3RunPresets.includes(preset);
+    const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(preset);
+    if (!uploaded.length && !installOnly && !isMiniMaxRun) throw new Error('Cần chọn ít nhất một ảnh hoặc video reference');
+    if (uploaded.length && (preset === 'scail2_full_install' || minimaxH3InstallPresets.includes(preset))) {
+      throw new Error('Preset chỉ cài đặt không nhận ảnh hoặc video');
+    }
     if (preset === 'rvm' && !(req.files?.videos || []).length) throw new Error('Preset RVM cần ít nhất một video reference');
     if (scail2RunPresets.includes(preset) && (req.files?.images || []).length !== 1) throw new Error('Run SCAIL2 cần đúng 1 ảnh reference');
     if (scail2RunPresets.includes(preset) && (req.files?.videos || []).length !== 1) throw new Error('Run SCAIL2 cần đúng 1 video driving');
+    if (isMiniMaxRun && (req.files?.videos || []).length) throw new Error('MiniMax H3 chỉ nhận ảnh tham chiếu, không nhận video');
+    const maxH3Images = isMiniMaxRef2va ? 9 : 2;
+    if (isMiniMaxRun && (req.files?.images || []).length > maxH3Images) {
+      throw new Error(
+        isMiniMaxRef2va
+          ? 'MiniMax H3 Ref2VA chỉ nhận tối đa 9 ảnh tham chiếu (<Picture 1>..9)'
+          : 'MiniMax H3 FL2VA chỉ nhận tối đa 2 ảnh (First Frame và Last Frame)',
+      );
+    }
+    if (isMiniMaxRun && !(req.files?.images || []).length && !(req.body.prompt || '').trim()) {
+      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh (T2VA)');
+    }
 
-    const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    const job = {
-      id,
-      status: 'queued',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+    await saveRunnerConfig({ sshCommand, remoteBase });
+    const job = createJobRecord({
       ssh,
       remoteBase,
-      remoteJobDir: `${remoteBase}/${id}`,
       preset,
       cleanAigc: !standaloneCleaner && req.body.cleanAigc === 'true',
       commandTemplate,
       prompt: req.body.prompt || '',
       files: uploaded,
       imageTempNames: new Set((req.files?.images || []).map((file) => file.filename)),
-      logs: [],
-      listeners: new Set(),
-      progress: { percent: 2, stage: 'Đang xếp hàng', etaSeconds: null, updatedAt: new Date().toISOString() },
-      outputs: [],
-      error: null,
-    };
-    jobs.set(id, job);
+    });
     res.status(202).json({ job: publicJob(job) });
-    void runJob(job);
   } catch (error) {
     await Promise.all(uploaded.map((file) => fsp.rm(file.path, { force: true })));
     res.status(400).json({ error: error.message });
@@ -308,6 +589,7 @@ async function runJob(job) {
   const aigcProfile = aigcProfiles.get(job.preset);
   const standaloneCleaner = Boolean(aigcProfile);
   const isScail2 = [...scail2InstallPresets, ...scail2RunPresets].includes(job.preset);
+  const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets].includes(job.preset);
   try {
     const scail2Full = ['scail2_full', 'scail2_full_install'].includes(job.preset);
     const lowWorkflowFilename = job.preset === 'scail2_run_20s' ? scail2ExtendedWorkflowFilename : scail2WorkflowFilename;
@@ -315,7 +597,7 @@ async function runJob(job) {
     setStatus(job, 'connecting');
     log(job, `Native OpenSSH direct ${job.ssh.username}@${job.ssh.host}:${job.ssh.port} · WARP dùng system route`);
     let connectError = '';
-    const connection = await execRemote(job.ssh, 'true', () => {}, (chunk) => { connectError += chunk; });
+    const connection = await execRemote(job.ssh, 'true', () => { }, (chunk) => { connectError += chunk; });
     if (connection.code !== 0) throw new Error(connectError.trim() || `SSH exit ${connection.code}`);
 
     if (job.preset === 'rvm') {
@@ -330,12 +612,13 @@ async function runJob(job) {
         (chunk) => chunk.split('\n').filter(Boolean).forEach((line) => log(job, line, 'stderr')),
       );
       if (check.code !== 0) throw new Error('RVM preflight thất bại: cloud cần Python 3, PyTorch, Torchvision và CUDA hoạt động');
-    } else if (isScail2) {
+    } else if (isScail2 || isMiniMaxH3) {
       setStatus(job, 'preparing');
-      log(job, 'Kiểm tra công cụ cài SCAIL2/ComfyUI trên GPU');
+      const label = isMiniMaxH3 ? 'MiniMax H3/ComfyUI' : 'SCAIL2/ComfyUI';
+      log(job, `Kiểm tra công cụ cài ${label} trên GPU`);
       const check = await execRemote(job.ssh, 'command -v python3 && command -v git && command -v curl');
-      if (check.code !== 0) throw new Error('SCAIL2 preflight thất bại: cloud cần python3, git và curl');
-      await fsp.access(scail2Full ? scail2FullWorkflowPath : lowWorkflowPath);
+      if (check.code !== 0) throw new Error(`${label} preflight thất bại: cloud cần python3, git và curl`);
+      if (isScail2) await fsp.access(scail2Full ? scail2FullWorkflowPath : lowWorkflowPath);
     }
 
     const inputDir = `${job.remoteJobDir}/input`;
@@ -345,6 +628,7 @@ async function runJob(job) {
     const usedNames = new Set();
     const images = [];
     const videos = [];
+    const audios = [];
     let runner = '';
     let workflow = '';
     const uploadStartedAt = performance.now();
@@ -375,6 +659,15 @@ async function runJob(job) {
       await uploadFile(job.ssh, scail2PipelinePath, `${job.remoteJobDir}/scail2_pipeline.py`);
       await uploadFile(job.ssh, scail2InstallerPath, `${job.remoteJobDir}/scail2_installer.py`);
       await uploadFile(job.ssh, scail2FullWorkflowPath, workflow);
+    } else if (minimaxH3InstallPresets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/minimax_h3_installer.py`;
+      log(job, 'Upload bộ cài MiniMax H3 FL2VA bằng native SCP');
+      await uploadFile(job.ssh, minimaxH3InstallerPath, runner);
+    } else if (minimaxH3RunPresets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/minimax_h3_pipeline.py`;
+      log(job, 'Upload pipeline và installer MiniMax H3 FL2VA bằng native SCP');
+      await uploadFile(job.ssh, minimaxH3PipelinePath, runner);
+      await uploadFile(job.ssh, minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
     }
 
     for (let index = 0; index < job.files.length; index += 1) {
@@ -388,7 +681,9 @@ async function runJob(job) {
       const remotePath = `${inputDir}/${name}`;
       log(job, `Native SCP upload ${file.originalname} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       await uploadFile(job.ssh, file.path, remotePath);
-      (job.imageTempNames.has(file.filename) ? images : videos).push(remotePath);
+      if (job.imageTempNames.has(file.filename)) images.push(remotePath);
+      else if (job.audioTempNames?.has(file.filename)) audios.push(remotePath);
+      else videos.push(remotePath);
     }
 
     const aigcCleaner = `${job.remoteJobDir}/aigc_cleaner.py`;
@@ -399,7 +694,7 @@ async function runJob(job) {
     }
     const command = standaloneCleaner
       ? `${cleanerCommand} --profile ${shellQuote(aigcProfile)} --inputs ${videos.map(shellQuote).join(' ')}`
-      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, videos, prompt: job.prompt, runner, workflow });
+      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, videos, audios, prompt: job.prompt, runner, workflow });
     const remoteStartedAt = performance.now();
     setStatus(job, standaloneCleaner ? 'cleaning' : 'running');
     log(job, `${standaloneCleaner ? 'Xoá watermark AIGC' : 'Chạy model'} trong ${job.remoteJobDir}`);
@@ -411,10 +706,10 @@ async function runJob(job) {
     }
     if (job.cleanAigc) {
       setStatus(job, 'cleaning');
-      log(job, 'Bắt đầu bước xoá watermark Wan 2.1 (8 steps) cho MP4 trong output');
+      log(job, 'Bắt đầu bước xoá watermark Wan 2.1 (10 steps · audio/grid scrub) cho MP4 trong output');
       const cleanResult = await execRemoteJob(
         job,
-        `cd ${shellQuote(job.remoteJobDir)} && bash -lc ${shellQuote(`${cleanerCommand} --profile wan21-synthid --wan-steps 8`)}`,
+        `cd ${shellQuote(job.remoteJobDir)} && bash -lc ${shellQuote(`${cleanerCommand} --profile wan21-synthid`)}`,
       );
       if (cleanResult.code !== 0) throw new Error(`Bước xoá watermark AIGC thất bại với exit code ${cleanResult.code}`);
     }
@@ -425,7 +720,7 @@ async function runJob(job) {
     log(job, 'Native SCP download toàn bộ output qua direct SSH/WARP');
     const transfer = await downloadDirectory(job.ssh, outputDir, localDir);
     job.outputs = transfer.outputs;
-    if (isScail2) {
+    if (isScail2 || isMiniMaxH3) {
       const timings = {
         connect_and_preflight: (uploadStartedAt - startedAt) / 1000,
         upload: (remoteStartedAt - uploadStartedAt) / 1000,
@@ -450,7 +745,7 @@ async function runJob(job) {
     log(job, `Hoàn tất: ${job.outputs.length} file output`);
   } catch (error) {
     log(job, error.message, 'stderr');
-    if (scail2RunPresets.includes(job.preset) && job.ssh) {
+    if ([...scail2RunPresets, ...minimaxH3RunPresets].includes(job.preset) && job.ssh) {
       try {
         const localDir = path.join(outputRoot, job.id);
         const transfer = await downloadDirectory(job.ssh, `${job.remoteJobDir}/output`, localDir);
@@ -473,6 +768,21 @@ app.get('/api/jobs/:id', (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).json({ error: 'Không tìm thấy job' });
   res.json({ job: publicJob(job) });
+});
+
+app.post('/api/jobs/:id/cancel', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Không tìm thấy job' });
+  if (['completed', 'failed'].includes(job.status)) {
+    return res.json({ ok: true, job: publicJob(job) });
+  }
+  job.cancelled = true;
+  if (job.activeChild && job.activeChild.exitCode === null) {
+    job.activeChild.kill('SIGTERM');
+  }
+  log(job, 'Job đã được huỷ từ API client', 'stderr');
+  setStatus(job, 'failed', { error: 'Job đã bị huỷ theo yêu cầu' });
+  res.json({ ok: true, job: publicJob(job) });
 });
 
 app.get('/api/jobs/:id/events', (req, res) => {

@@ -14,19 +14,32 @@ const outputCount = document.querySelector('#output-count');
 const runButton = form.querySelector('.run-button');
 const imageInput = form.elements.images;
 const videoInput = form.elements.videos;
+const imageZone = imageInput.closest('.dropzone');
 const videoZone = videoInput.closest('.dropzone');
 const commandField = document.querySelector('#model-command-field');
 const commandTokens = form.querySelector('.tokens');
 const aigcOption = form.querySelector('.aigc-option');
 const standaloneCleanerPresets = ['aigc_clean', 'aigc_wan'];
+const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
+const minimaxH3Ref2vaPresets = ['minimax_h3_ref2va', 'minimax_h3_ref2va_turbo'];
+const minimaxH3RunPresets = [...minimaxH3Fl2vaPresets, ...minimaxH3Ref2vaPresets];
+const minimaxH3InstallPresets = ['minimax_h3_install', 'minimax_h3_install_all'];
+const installOnlyPresets = ['scail2_install', 'scail2_full_install', ...minimaxH3InstallPresets];
 let eventSource;
 let etaTicker;
 let activeJobSnapshot = null;
 const seenLogs = new Set();
+const minimaxPythonSelector = 'PYTHON=""; for P in /venv/main/bin/python /opt/conda/bin/python python3; do if command -v "$P" >/dev/null 2>&1 && "$P" -c "import torch" 2>/dev/null; then PYTHON="$P"; break; fi; done; if [ -z "$PYTHON" ]; then if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; fi';
 const presetCommands = {
   rvm: 'if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; if command -v uv >/dev/null; then uv pip install --python "$PYTHON" av pims tqdm pillow; else "$PYTHON" -m pip install --quiet av pims tqdm pillow; fi && "$PYTHON" {runner} --inputs {videos} --output-dir {output_dir}',
-  scail2_install: 'if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --output-dir {output_dir}',
-  scail2_run: 'if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --output-dir {output_dir}',
+  scail2_install: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --output-dir {output_dir}`,
+  scail2_run: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --output-dir {output_dir}`,
+  minimax_h3_install: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task fl2va --output-dir {output_dir} --precision auto`,
+  minimax_h3_install_all: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task all --output-dir {output_dir} --precision auto`,
+  minimax_h3_fl2va: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task fl2va --images {images} --prompt {prompt} --duration 7 --precision auto --output-dir {output_dir}`,
+  minimax_h3_fl2va_turbo: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task fl2va --images {images} --prompt {prompt} --duration 7 --turbo --precision auto --output-dir {output_dir}`,
+  minimax_h3_ref2va: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --precision auto --output-dir {output_dir}`,
+  minimax_h3_ref2va_turbo: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --turbo --precision auto --output-dir {output_dir}`,
   custom: 'python /opt/model/run.py --images {images} --videos {videos} --prompt {prompt} --output {output_dir}',
 };
 presetCommands.scail2_full = presetCommands.scail2_run;
@@ -39,38 +52,78 @@ const statusMeta = {
 };
 
 function updatePreset() {
-  const standaloneCleaner = standaloneCleanerPresets.includes(modelPreset.value);
-  form.elements.command.value = presetCommands[modelPreset.value] ?? '';
+  const preset = modelPreset.value;
+  const standaloneCleaner = standaloneCleanerPresets.includes(preset);
+  const isMiniMaxRun = minimaxH3RunPresets.includes(preset);
+  const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(preset);
+  const isMiniMaxInstall = minimaxH3InstallPresets.includes(preset);
+  const hideImageZone = standaloneCleaner || isMiniMaxInstall;
+  const hideVideoZone = isMiniMaxRun || isMiniMaxInstall;
+  form.elements.command.value = presetCommands[preset] ?? '';
   form.elements.command.disabled = standaloneCleaner;
   commandField.classList.toggle('hidden', standaloneCleaner);
   commandTokens.classList.toggle('hidden', standaloneCleaner);
-  form.elements.cleanAigc.disabled = standaloneCleaner;
-  aigcOption.classList.toggle('hidden', standaloneCleaner);
-  imageInput.disabled = standaloneCleaner;
-  imageInput.closest('.dropzone').classList.toggle('hidden', standaloneCleaner);
+  form.elements.cleanAigc.disabled = standaloneCleaner || isMiniMaxInstall;
+  aigcOption.classList.toggle('hidden', standaloneCleaner || isMiniMaxInstall);
+  imageInput.disabled = hideImageZone;
+  imageZone.classList.toggle('hidden', hideImageZone);
+  imageZone.querySelector('strong').textContent = isMiniMaxRef2va
+    ? 'Ảnh nhân vật / bối cảnh (tối đa 9)'
+    : isMiniMaxRun
+      ? 'Ảnh First / Last Frame'
+      : 'Ảnh reference';
+  imageZone.querySelector('small').textContent = isMiniMaxRef2va
+    ? 'Thứ tự chọn = <Picture 1>, <Picture 2>… trong Prompt'
+    : isMiniMaxRun
+      ? '0 ảnh = T2VA · 1 = I2VA · 2 = First+Last'
+      : 'PNG, JPG, WEBP…';
+  videoInput.disabled = hideVideoZone;
+  videoZone.classList.toggle('hidden', hideVideoZone);
   videoInput.accept = standaloneCleaner ? '.mp4,.mov,.m4v' : 'video/*';
   videoZone.querySelector('strong').textContent = standaloneCleaner ? 'Video cần xử lý' : 'Video reference';
   videoZone.querySelector('small').textContent = standaloneCleaner ? 'MP4, MOV, M4V' : 'MP4, MOV, WEBM…';
-  document.querySelector('.prompt-field').classList.toggle('hidden', modelPreset.value !== 'custom');
+  document.querySelector('.prompt-field').classList.toggle('hidden', preset !== 'custom' && !isMiniMaxRun);
   const note = document.querySelector('#preset-note');
-  note.classList.toggle('hidden', modelPreset.value === 'custom');
+  note.classList.toggle('hidden', preset === 'custom');
   const notes = {
     scail2_run: ['SCAIL2 v4.6 · tối đa 15 giây', 'Chọn đúng 1 ảnh và 1 video. App tự giới hạn 450 frame, chạy workflow low-memory và tải MP4 về local.'],
     scail2_run_20s: ['SCAIL2 Low Memory · 20 giây', 'Chọn đúng 1 ảnh và 1 video. Render FP8 với giới hạn 704 px, rồi upscale MP4 lên 1080×1920.'],
     scail2_full: ['SCAIL2 v4.6 · máy khỏe', 'Chọn đúng 1 ảnh và 1 video. Chạy FP16, xuất 1080×1920 trong ComfyUI và tự tải MP4 về máy.'],
-    scail2_full_install: ['SCAIL2 Fast 15s · chỉ cài FP16', 'Cài ComfyUI, custom nodes, SageAttention và model FP16. Không cần ảnh hoặc video.'],
-    scail2_install: ['SCAIL2 v4.6 installer', 'Chỉ cài ComfyUI, custom nodes, SageAttention và toàn bộ model; không cần chọn input.'],
+    scail2_full_install: ['SCAIL2 Fast 15s · chỉ cài FP16', 'Cài ComfyUI, 5 custom nodes, SageAttention (wheel/compile) song song lúc tải 7 model FP16 bằng hf_xet/aria2c. Không cần ảnh hoặc video.'],
+    scail2_install: ['SCAIL2 v4.6 installer', 'Kiểm tra disk nhanh, clone song song ComfyUI + 5 custom nodes, cài uv/SageAttention song song lúc tải toàn bộ 7 model bằng hf_xet/aria2c; không cần chọn input.'],
+    minimax_h3_fl2va: ['MiniMax H3 FL2VA · 20 steps + Audio', 'Chọn 0–2 ảnh (1 ảnh = First Frame, 2 ảnh = First + Last Frame) và nhập Prompt. Tự tải song song (aria2c x16), chọn INT8 (cu130) hoặc FP8, bật SageAttention & expandable CUDA.'],
+    minimax_h3_fl2va_turbo: ['MiniMax H3 FL2VA · Turbo 8 steps + Audio', 'Chạy nhanh gấp ~2.5x với 8-step Lightning LoRA + SageAttention + NVFP4 Qwen3-VL. Chọn 0–2 ảnh (First/Last Frame) và nhập Prompt.'],
+    minimax_h3_ref2va_turbo: ['MiniMax H3 Ref2VA · Turbo 4 steps + Audio', 'Khoá mặt & trang phục nhiều nhân vật bằng 1–9 ảnh tham chiếu (<Picture 1>, <Picture 2>…). Tự giữ tỷ lệ 9:16, ref_image_size=max; thêm --guide-first nếu muốn ghim <Picture 1> làm Frame 0.'],
+    minimax_h3_ref2va: ['MiniMax H3 Ref2VA · 20 steps + Audio', 'Khoá mặt & bối cảnh chất lượng cao với 20 steps + SageAttention. Chọn tối đa 9 ảnh tương ứng <Picture 1>..9 trong Prompt; thêm --guide-first để ghim <Picture 1> làm Frame 0.'],
+    minimax_h3_install_all: ['MiniMax H3 (FL2VA + Ref2VA) installer', 'Cài ComfyUI/SageAttention song song lúc tải đồng thời cả 7 file FL2VA + Ref2VA (tối đa 8 luồng aria2c x16; cần đĩa trống ~75–80 GiB).'],
+    minimax_h3_install: ['MiniMax H3 FL2VA installer', 'Cài ComfyUI + SageAttention + aria2c và tải song song bộ model MiniMax H3 FL2VA (tự nhận INT8 cho CUDA 13+ hoặc FP8).'],
     rvm: ['RVM test flow', 'Xuất preview nền xanh, foreground và alpha matte cho mỗi video.'],
-    aigc_clean: ['Xoá watermark AIGC trên GPU', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. App tải các bản đã xử lý về Local outputs.'],
-    aigc_wan: ['Xoá watermark AIGC bằng Wan 2.1 (8 steps)', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. Worker tải song song model, chạy Wan 720p BF16 với log tiến độ từng step và upscale lại độ phân giải gốc.'],
+    aigc_clean: ['Xoá watermark AIGC trên GPU', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. App chạy 2D VAE SynthID + làm sạch audio/lưới pixel rồi tải về Local outputs.'],
+    aigc_wan: ['Xoá watermark AIGC bằng Wan 2.1 (10 steps)', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. Chạy Wan 720p BF16 (chunk 81f, strength 0.45), làm sạch audio + phá lưới pixel và upscale về độ phân giải gốc.'],
   };
-  const [title, description] = notes[modelPreset.value] || ['', ''];
+  const [title, description] = notes[preset] || ['', ''];
   note.querySelector('strong').textContent = title;
   note.querySelector('span').textContent = description;
 }
 
 modelPreset.addEventListener('change', updatePreset);
 updatePreset();
+
+void (async () => {
+  try {
+    const response = await fetch('/api/config');
+    if (!response.ok) return;
+    const config = await response.json();
+    if (config.sshCommand && !form.elements.sshCommand.value.trim()) {
+      form.elements.sshCommand.value = config.sshCommand;
+    }
+    if (config.remoteBase && (!form.elements.remoteBase.value.trim() || form.elements.remoteBase.value === '/workspace/gpu-jobs')) {
+      form.elements.remoteBase.value = config.remoteBase;
+    }
+  } catch {
+    // Ignore initial config fetch errors.
+  }
+})();
 
 for (const input of form.querySelectorAll('.dropzone input')) {
   const zone = input.closest('.dropzone');
@@ -118,24 +171,32 @@ form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const standaloneCleaner = standaloneCleanerPresets.includes(modelPreset.value);
   const images = imageInput.disabled ? 0 : imageInput.files.length;
-  const videos = videoInput.files.length;
+  const videos = videoInput.disabled ? 0 : videoInput.files.length;
+  const promptText = form.elements.prompt.value.trim();
   if (standaloneCleaner && (videos < 1 || videos > 10 || [...videoInput.files].some((file) => !/\.(mp4|mov|m4v)$/i.test(file.name)))) {
     return showFormError('Chọn từ 1 đến 10 video MP4, MOV hoặc M4V để xoá watermark AIGC.');
   }
-  const installOnly = ['scail2_install', 'scail2_full_install'].includes(modelPreset.value);
-  if (!images && !videos && !installOnly) return showFormError('Chọn ít nhất một ảnh hoặc video reference.');
+  const installOnly = installOnlyPresets.includes(modelPreset.value);
+  const isMiniMaxRun = minimaxH3RunPresets.includes(modelPreset.value);
+  const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(modelPreset.value);
+  if (!images && !videos && !installOnly && !isMiniMaxRun) return showFormError('Chọn ít nhất một ảnh hoặc video reference.');
   if (modelPreset.value === 'rvm' && !videos) return showFormError('RVM cần ít nhất một video reference.');
   const scail2Run = ['scail2_run', 'scail2_run_20s', 'scail2_full'].includes(modelPreset.value);
   if (scail2Run && images !== 1) return showFormError('Run SCAIL2 cần đúng 1 ảnh reference.');
   if (scail2Run && videos !== 1) return showFormError('Run SCAIL2 cần đúng 1 video driving.');
+  if (isMiniMaxRun && !isMiniMaxRef2va && images > 2) return showFormError('MiniMax H3 FL2VA chỉ nhận tối đa 2 ảnh (First Frame và Last Frame).');
+  if (isMiniMaxRef2va && images > 9) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 9 ảnh reference.');
+  if (isMiniMaxRun && !images && !promptText) return showFormError('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh (T2VA).');
 
   runButton.disabled = true;
   runButton.querySelector('span').textContent = 'Đang tạo job…';
   resetConsole();
   try {
     const data = new FormData(form);
-    if (modelPreset.value === 'scail2_full_install') {
+    if (modelPreset.value === 'scail2_full_install' || minimaxH3InstallPresets.includes(modelPreset.value)) {
       data.delete('images');
+      data.delete('videos');
+    } else if (isMiniMaxRun) {
       data.delete('videos');
     }
     const response = await fetch('/api/jobs', { method: 'POST', body: data });
