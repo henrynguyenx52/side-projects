@@ -34,7 +34,121 @@ Preset **Chỉ xoá watermark AIGC · Wan 2.1 (10 steps)** chạy thẳng pipeli
 - Toàn bộ network dùng `/usr/bin/ssh` và `/usr/bin/scp` của hệ điều hành, nên WARP áp dụng tự động ở tầng route.
 - Transfer tắt SSH compression vì image/video đã nén sẵn, bật `IPQoS=throughput`, keepalive và connection timeout.
 - Log hoàn tất hiển thị tổng MB, số giây và tốc độ MB/s.
+- App chạy lệnh trên GPU ở chế độ **detached** (`nohup`/`setsid` ghi `.runner-*.log` và `.runner-*.exit`), tự kết nối lại SSH nếu mạng chập chờn hoặc máy ngủ rồi thức dậy, dùng `caffeinate -i` trên macOS để tránh sleep khi tắt màn hình, và tự nối lại job đang chạy khi mở lại trình duyệt.
 - Không còn dependency hoặc fallback qua `ssh2`/SFTP JavaScript.
+
+## MiniMax H3 trên Modal
+
+[Launcher Modal](scripts/modal_h3.py) mở một GPU Sandbox và in lệnh SSH để dán vào runner. Nó chuyển SSH/SCP qua tunnel TLS của Modal bằng một cổng chỉ lắng nghe trên `127.0.0.1`. Cần Python 3.11+ trên máy local và tài khoản Modal có phương thức thanh toán hợp lệ để cấp GPU. [Hướng dẫn Modal](https://modal.com/docs/guide/getting-started) · [Yêu cầu GPU](https://modal.com/docs/guide/gpu)
+
+Giấy phép cộng đồng của MiniMax H3 loại trừ Mỹ, EU, Anh và Hàn Quốc, kể cả khi thử nghiệm cá nhân. Với giấy phép này, chỉ định vùng chạy phù hợp như `jp` (Nhật Bản) và dùng `--no-volume` vì Modal lưu Volume ở Mỹ. Khi dùng ổ tạm, model được dùng lại trong cùng phiên và tải lại khi mở phiên mới. [Giấy phép MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) · [Vị trí lưu dữ liệu của Modal](https://modal.com/docs/guide/data-residency)
+
+Launcher hỗ trợ ba cách chọn vùng. Ví dụ giá dưới đây chỉ tính GPU L4 theo giá niêm yết. Sandbox tính thêm CPU và RAM. [Giá Modal](https://modal.com/pricing) · [Hệ số theo vùng](https://modal.com/docs/guide/region-selection#pricing)
+
+- Bỏ `--region` để Modal tự chọn vùng theo capacity (1.00×, khoảng $0.80/giờ GPU). Sandbox có thể chạy ở Mỹ.
+- Dùng `--region ap` để chọn vùng Châu Á – Thái Bình Dương (1.15×, khoảng $0.92/giờ GPU). Vùng này bao gồm Hàn Quốc.
+- Dùng `--region jp` hoặc một vùng hẹp như `au`, `ap-south` hay `ap-southeast` (1.75×, khoảng $1.40/giờ GPU). Có thể lặp `--region` để Modal chọn trong các vùng đã chỉ định.
+
+Trong thư mục `gpu-cloud-runner`, chuẩn bị môi trường và đăng nhập vào workspace có credit. Tạo key nếu máy chưa có cặp key tại đường dẫn bên dưới.
+
+```bash
+python3.12 -m venv .tmp/modal-venv
+source .tmp/modal-venv/bin/activate
+python -m pip install modal
+modal setup
+ssh-keygen -t ed25519 -f ~/.ssh/gpu-cloud-runner-modal
+ssh-add ~/.ssh/gpu-cloud-runner-modal
+```
+
+Mở Sandbox từ cùng terminal. Giữ terminal này chạy trong suốt phiên.
+
+```bash
+python scripts/modal_h3.py --region jp --no-volume --minutes 60
+```
+
+1. Chạy `npm start` ở terminal khác rồi mở <http://127.0.0.1:4173>.
+2. Dán lệnh `ssh` do launcher in ra và bấm **Test SSH**. Giữ **Remote workspace** là `/workspace/gpu-jobs`.
+3. Chọn **MiniMax H3 FL2VA · chỉ cài setup & tải model song song**, rồi bấm **Run on cloud GPU**. Bước này cài ComfyUI và tải weights cho FL2VA. Nếu chỉ cần thử một clip, có thể chọn preset Turbo ngay để nó tự chuẩn bị model còn thiếu.
+4. Chọn **MiniMax H3 FL2VA · Turbo 8 steps + Audio**, nhập prompt và đặt 5 giây để thử. Có thể chọn thêm một ảnh làm first frame. Sau khi runner tải MP4 về **Local outputs**, nhấn `Ctrl+C` trong terminal launcher để dừng GPU.
+
+Weights tải thẳng từ Hugging Face xuống Sandbox. Cold start của FL2VA Turbo tải song song 5 file, trong lúc ComfyUI cài dependencies. Image Modal cài sẵn `hf-xet` để installer ưu tiên chế độ high performance và giới hạn bộ đệm theo từng tiến trình tải. Nếu Xet lỗi, `aria2c` dùng tối đa 16 kết nối mỗi file rồi mới chuyển sang `curl` nếu cần. Log hiển thị tốc độ, còn `install-report.json` hoặc `run-report.json` ghi thời gian `model_download`. [Cấu hình Hugging Face Xet](https://huggingface.co/docs/hub/xet/using-xet-storage)
+
+Với `RTX-PRO-6000`, 2 core và 64 GiB RAM ở `jp`, ước tính khoảng **$8.50/giờ compute** theo đơn giá công bố và hệ số vùng 1.75×. Sandbox còn sống vẫn tính thời gian GPU. Mỗi phiên mặc định tối đa 60 phút, kể cả lúc tải model hoặc chờ giữa hai job. Với $30, kiểm tra Usage sau lần thử đầu để biết chi phí thực. [Giá Modal](https://modal.com/pricing) · [Hệ số theo vùng](https://modal.com/docs/guide/region-selection#pricing)
+
+## Chạy trên Google Colab
+
+Google Colab không mở sẵn cổng SSH, nên cần bật `sshd` (chỉ nhận public key vì runner dùng `BatchMode=yes`) và mở TCP tunnel qua [launcher Colab](scripts/colab_ssh.py). Xem thêm [hướng dẫn từng bước chạy MiniMax H3 + backup SageAttention trên Colab](scripts/colab-minimax-h3-instruction.md).
+
+Lấy public key trên máy local (`cat ~/.ssh/id_ed25519.pub`, hoặc tạo key mới bằng `ssh-keygen -t ed25519`), rồi chạy một trong hai cách sau trong cell của Google Colab (đã chọn GPU runtime):
+
+**Cách 1: Upload `scripts/colab_ssh.py` lên `/content/colab_ssh.py` rồi chạy**
+
+```python
+!python /content/colab_ssh.py --public-key "ssh-ed25519 AAAA... thay-bang-public-key-cua-ban"
+```
+
+Mặc định script dùng Pinggy qua cổng `443` (`free.pinggy.io`, không cần tài khoản hay token và không bị chặn cổng như `bore.pub:7835`). Có thể đổi sang `--tunnel bore` hoặc `--tunnel ngrok --ngrok-token "YOUR_TOKEN"`.
+
+**Cách 2: Dán trực tiếp vào một cell trên Google Colab**
+
+```bash
+%%bash
+SSH_PUBKEY="ssh-ed25519 AAAA... thay-bang-public-key-cua-ban"
+SSH_PUBKEY="$(printf '%s' "$SSH_PUBKEY" | tr -d '\r\n')"
+
+mkdir -p /content/workspace /root/.ssh /run/sshd
+[ -e /workspace ] || ln -s /content/workspace /workspace
+mkdir -p /workspace/gpu-jobs
+printf '%s\n' "$SSH_PUBKEY" > /root/.ssh/authorized_keys
+chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
+printf 'PATH=%s\nLD_LIBRARY_PATH=%s\nUV_SYSTEM_PYTHON=1\n' "$PATH" "$LD_LIBRARY_PATH" > /root/.ssh/environment
+chmod 600 /root/.ssh/environment
+
+apt-get update -qq && apt-get install -qq -y openssh-server sshpass >/dev/null
+ssh-keygen -A >/dev/null
+pkill -x sshd || true
+/usr/sbin/sshd -p 22 \
+  -o PermitRootLogin=prohibit-password \
+  -o AuthenticationMethods=publickey \
+  -o PasswordAuthentication=no \
+  -o KbdInteractiveAuthentication=no \
+  -o PermitUserEnvironment=yes \
+  -o DisableForwarding=yes
+
+pkill -f "free.pinggy.io" || true
+rm -f /tmp/pinggy.log
+nohup sshpass -p "" ssh -p 443 -T \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o ServerAliveInterval=30 \
+  -o ExitOnForwardFailure=yes \
+  -R 0:localhost:22 tcp@free.pinggy.io </dev/null >/tmp/pinggy.log 2>&1 &
+
+for i in $(seq 1 20); do
+  if grep -q "tcp://" /tmp/pinggy.log 2>/dev/null; then break; fi
+  sleep 1
+done
+cat /tmp/pinggy.log
+ENDPOINT=$(grep -oE 'tcp://[A-Za-z0-9.-]+:[0-9]+' /tmp/pinggy.log | head -n1 || true)
+if [ -n "$ENDPOINT" ]; then
+  HOST_PORT=${ENDPOINT#tcp://}
+  echo ""
+  echo "Paste into GPU Cloud Runner:"
+  echo "ssh -p ${HOST_PORT##*:} -i ~/.ssh/id_ed25519 root@${HOST_PORT%%:*}"
+fi
+```
+
+Sau khi Pinggy in ra dòng dạng `tcp://<HOST>.a.pinggy.link:<PORT>`, dán lệnh SSH tương ứng vào GPU Cloud Runner và bấm **Test SSH** (giữ nguyên **Remote workspace** là `/workspace/gpu-jobs`):
+
+```bash
+ssh -p <PORT> -i ~/.ssh/id_ed25519 root@<HOST>.a.pinggy.link
+```
+
+Lưu ý khi dùng Colab:
+
+- **Phần cứng theo gói Colab**: Colab miễn phí (T4 ~15–16 GB VRAM, ổ đĩa trống ~35–40 GB) phù hợp với **Robust Video Matting** và **Chỉ xoá watermark AIGC · SynthID**; **MiniMax H3** và **SCAIL2** cần GPU từ 24 GB VRAM trở lên (Ampere/Ada như L4/A100 trên Colab Pro) và nhiều dung lượng đĩa trống hơn.
+- **Vòng đời tunnel & runtime**: Với Cách 1 (`colab_ssh.py`), giữ cell chạy trong suốt phiên; với Cách 2 (`%%bash`), tunnel chạy nền bằng `nohup` nên cell sẽ hoàn tất sau vài giây và in sẵn lệnh `ssh`. Dữ liệu trong `/workspace` tồn tại đến khi bạn đóng/xoá runtime Colab. Lưu ý tunnel miễn phí của Pinggy tự hết hạn sau 60 phút (chạy lại cell nếu cần gia hạn thêm 60 phút, hoặc dùng `--tunnel ngrok` nếu có token).
+- **Trùng port / host key**: Nếu một phiên mới dùng lại địa chỉ cũ trong `~/.ssh/known_hosts`, xoá fingerprint cũ trên máy local bằng `ssh-keygen -R "[<HOST>]:<PORT>"`.
 
 ## Preset Robust Video Matting
 
@@ -72,11 +186,10 @@ python /opt/my-model/infer.py \
 
 Chọn **Máy yếu (FP8) · chỉ cài setup** để GPU tự nhận file `22_v4.6_full_15s_fast_low_memory.json` ở thư mục cha của app. Preset không cần chọn ảnh/video. Nó sẽ:
 
-- kiểm tra SageAttention ngay đầu setup. Runner dùng bản đang cài nếu kernel chạy được, hoặc tìm wheel Linux x86_64 của PixelOven khớp Python, PyTorch, CUDA và GPU, xác thực SHA-256 rồi test kernel. Nếu bước này lỗi, job dừng trước khi cài ComfyUI hay tải model;
-- cài ComfyUI tại `/workspace/ComfyUI` nếu chưa có;
-- cài custom nodes SCAIL2 Easy, KJNodes, VideoHelperSuite, ComfyUI Essentials và ComfyLiterals;
-- kiểm tra lại kernel SageAttention nếu vừa cài các phụ thuộc;
-- đọc workflow và tải bảy model từ Hugging Face vào `models/checkpoints`, `diffusion_models`, `text_encoders`, `clip_vision`, `loras` và `vae`; checkpoint diffusion FP16 trong workflow được tự thay bằng bản `fp8_scaled` để giảm khoảng một nửa RAM model;
+- chạy song song cài công cụ hệ thống (`ffmpeg`, `aria2c`), clone `--depth 1` ComfyUI tại `/workspace/ComfyUI` cùng 5 custom nodes (SCAIL2 Easy, KJNodes, VideoHelperSuite, ComfyUI Essentials, ComfyLiterals) và chuẩn bị `PyTorch CUDA`/`uv`/`hf_xet` nếu thiếu;
+- kiểm tra dung lượng đĩa song song trước khi tải (trừ phần `.part`/`.hf-stage-*` đã tải dở và giữ 2 GiB dự phòng cho output);
+- chạy song song 2 nhánh: cài gộp requirements (ghim phiên bản `torch` hiện tại) + cài/kiểm tra kernel SageAttention (wheel PixelOven hoặc build từ source nếu có `nvcc`) **cùng lúc** với tải song song 7 model từ Hugging Face (`hf_xet` `HF_XET_HIGH_PERFORMANCE=1` hoặc fallback `aria2c`/`curl`); checkpoint diffusion FP16 trong workflow được tự thay bằng bản `fp8_scaled` để giảm khoảng một nửa RAM model;
+- kiểm tra lại kernel SageAttention nếu vừa cài các phụ thuộc Python;
 - tải `install-report.json` về thư mục output local sau khi hoàn tất.
 
 Các file đã có (lớn hơn 1 MB) được giữ nguyên nên có thể chạy lại an toàn. Nên chuẩn bị ít nhất 40–45 GB trống cho bộ model FP8. Muốn dùng thư mục khác, sửa đối số `--comfyui` trong command của preset.
@@ -88,7 +201,7 @@ Trước khi tải model, runner hỏi dung lượng các file còn thiếu, tr�
 Chọn **SCAIL2 v4.6 · máy yếu (FP8) · 15 giây**, sau đó chọn đúng một ảnh reference và một driving video. Pipeline sẽ tự động:
 
 1. chạy installer nếu ComfyUI, custom nodes, SageAttention, FFmpeg, comfy-cli hoặc model còn thiếu;
-2. chuyển video về 30 FPS CFR và đúng 450 frame: clip dài bị cắt ở 15 giây, clip ngắn lặp frame cuối; giữ audio gốc hoặc thêm silent AAC track nếu nguồn không có tiếng;
+2. chuyển video về 30 FPS CFR và giới hạn tối đa 450 frame (15s) hoặc 600 frame (20s): clip ngắn hơn giữ nguyên thời lượng thực tế, không lặp frame đứng hình cuối clip; giữ audio gốc hoặc thêm silent AAC track nếu nguồn không có tiếng;
 3. chép input với tên job-unique vào root `ComfyUI/input` để VideoHelperSuite nhận diện video;
 4. thay ảnh/video, tháo liên kết INT không tương thích khỏi `force_rate`, chọn diffusion FP8 và đặt output prefix riêng;
 5. tự chọn SageAttention FP8++ cho GPU SM89+ hoặc FP16 CUDA cho GPU SM80/SM86;
@@ -100,6 +213,10 @@ Chọn **SCAIL2 v4.6 · máy yếu (FP8) · 15 giây**, sau đó chọn đúng m
 Nếu WebSocket bị ngắt sau khi sampling, pipeline kiểm tra `/history/{prompt_id}` để phục hồi job đã hoàn tất. Nếu ComfyUI thực sự crash, app tải `comfyui.log` về Local outputs và đưa phần log cuối vào thông báo lỗi.
 
 Lần chạy đầu có thể mất nhiều thời gian vì phải cài và tải model. Các lần sau bỏ qua phần đã có. Pipeline chỉ bind ComfyUI vào `127.0.0.1`, không mở cổng GPU ra Internet.
+
+Preset **SCAIL2 v5.2 (RTX 4090 · 24GB FP8) · tối đa 20 giây** dùng `SCAIL2_V52_4090_20S.json`: chuẩn hóa video 30 FPS CFR tối đa 600 frame (clip ngắn hơn giữ nguyên thời lượng thực tế, giới hạn chiều cao decode `928`), render `512×928` (`6` steps, `lightx2v 0.8`, `chunk 85 / overlap 9`, trung gian `CRF 6`) kèm guard `4n+1` tương ứng; trên RTX 4090 bật `SageAttention fp8++` và `torch.compile` (trên Ampere tự chuyển về `fp16` và bypass `torch.compile`), rồi upscale FFmpeg lên `1080×1920`.
+
+Preset **SCAIL2 v5.3 (RTX 4090 · 2 ảnh toàn thân + cận mặt · Context) · tối đa 20 giây** dùng `SCAIL2_V53_4090_20S.json`: nhận 2 ảnh theo thứ tự (ảnh 1 toàn thân → node `42`, ảnh 2 cận mặt → node `55`, hoặc chỉ 1 ảnh sẽ tự bypass cận mặt), bật `long_video_mode = context_sampling` (`81/20`) để giữ mặt xuyên suốt clip và tự cập nhật `ComfyUI-SCAIL2-Easy` nếu bản trên máy chưa hỗ trợ `context_sampling`.
 
 Preset **SCAIL2 v4.6 · máy khỏe (FP16) · 15 giây** dùng `22_v4.6_full_15s_fast.json` và worker riêng. Worker cài checkpoint FP16 nếu thiếu, tái sử dụng các model dùng chung và tải MP4 1080×1920 do ComfyUI xuất trực tiếp về máy. Workflow lấy 450 frame ở 30 FPS, thêm 3 frame cho sampling và trim 3 frame trước khi xuất.
 

@@ -61,7 +61,8 @@ MODEL_REPLACEMENTS = {
 
 SAGE_WHEEL_REPO = "pixeloven/SageAttention-Wheels"
 DOWNLOAD_WORKERS = 8
-ARIA2_CONNECTIONS = 16
+HF_XET_WORKERS = 4
+ARIA2_CONNECTIONS = 8
 ARIA2_MIN_SPLIT = "4M"
 OUTPUT_RESERVE_BYTES = 2 * 2**30
 PENDING_REQUIREMENTS = ".scail2-requirements-pending"
@@ -151,18 +152,108 @@ def reexec_with_torch_python_if_available():
         os.execv(found, [found, *sys.argv])
 
 
-def pip_install(python, *args):
-    if shutil.which("uv"):
-        run(["uv", "pip", "install", "--python", python, *args])
+def uv_executable(python=sys.executable):
+    if python:
+        beside_python = Path(python).resolve().parent / "uv"
+        if beside_python.is_file():
+            return str(beside_python)
+    return shutil.which("uv")
+
+
+def pip_install(python, *args, env=None):
+    uv = uv_executable(python)
+    if uv:
+        run([uv, "pip", "install", "--python", python, *args], env=env)
     else:
-        run([python, "-m", "pip", "install", *args])
+        run([python, "-m", "pip", "install", *args], env=env)
+
+
+def _parse_cuda_tuple(cuda_version):
+    if not cuda_version:
+        return (0, 0)
+    parts = []
+    for token in str(cuda_version).split(".")[:2]:
+        digits = "".join(ch for ch in token if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+
+def detect_driver_cuda():
+    try:
+        result = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", result.stdout or "")
+    return match.group(1) if match else None
+
+
+def select_torch_cuda_tag(driver_cuda):
+    ver = _parse_cuda_tuple(driver_cuda)
+    if ver >= (13, 0):
+        return "cu130"
+    if ver >= (12, 8):
+        return "cu128"
+    if ver >= (12, 6):
+        return "cu126"
+    return "cu124"
+
+
+def ensure_torch(python):
+    if python_has_cuda_torch(python):
+        return
+    driver_cuda = detect_driver_cuda()
+    if not driver_cuda:
+        raise RuntimeError(
+            "Không tìm thấy PyTorch CUDA trong Python và không đọc được `nvidia-smi`. "
+            "Hãy kiểm tra driver GPU của instance."
+        )
+    cu_tag = select_torch_cuda_tag(driver_cuda)
+    index_url = f"https://download.pytorch.org/whl/{cu_tag}"
+    print(f"Chưa có PyTorch trong {python}; tự cài PyTorch CUDA ({cu_tag} · driver CUDA {driver_cuda})", flush=True)
+    pip_install(python, "torch", "torchvision", "torchaudio", "--index-url", index_url)
+    if not python_has_cuda_torch(python):
+        raise RuntimeError(f"Đã cài PyTorch ({cu_tag}) nhưng torch.cuda.is_available() vẫn là False")
+
+
+def ensure_fast_install_tools(python):
+    """Best-effort install of uv and hf_xet so parallel setup/download runs at full speed."""
+    if not uv_executable(python):
+        try:
+            run([python, "-m", "pip", "install", "--quiet", "uv"])
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Không cài được uv ({error}); dùng pip mặc định", flush=True)
+    if not hf_xet_available():
+        try:
+            pip_install(python, "--quiet", "huggingface_hub>=0.32", "hf_xet")
+            importlib.invalidate_caches()
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Không cài được hf_xet ({error}); sẽ dùng aria2c/curl", flush=True)
 
 
 def sync_repository(url, destination, *, missing):
     pending = destination / PENDING_REQUIREMENTS
-    if missing:
+    if not missing:
+        return
+    # `git clone` fails with exit 128 when destination already has subdirectories
+    # (for example `custom_nodes/` created for parallel cloning or `models/`).
+    has_existing_entries = destination.exists() and any(destination.iterdir())
+    if not has_existing_entries:
         run(["git", "clone", "--depth", "1", url, str(destination)])
-        pending.touch()
+    else:
+        run(["git", "init", str(destination)])
+        remote_check = subprocess.run(
+            ["git", "-C", str(destination), "remote", "get-url", "origin"],
+            capture_output=True, text=True,
+        )
+        if remote_check.returncode == 0:
+            run(["git", "-C", str(destination), "remote", "set-url", "origin", url])
+        else:
+            run(["git", "-C", str(destination), "remote", "add", "origin", url])
+        run(["git", "-C", str(destination), "fetch", "--depth", "1", "origin", "HEAD"])
+        run(["git", "-C", str(destination), "checkout", "-f", "FETCH_HEAD"])
+    pending.touch()
 
 
 def ensure_repository(url, destination, *, missing):
@@ -264,8 +355,10 @@ def check_model_disk_space(comfyui, models, output_dir):
         partial = destination.with_suffix(destination.suffix + ".part")
         if partial.with_suffix(".part.aria2").is_file():
             partial_bytes = _file_allocated_bytes(partial)
+        elif partial.is_file():
+            partial_bytes = partial.stat().st_size
         else:
-            partial_bytes = partial.stat().st_size if partial.is_file() else 0
+            partial_bytes = min(size, _stage_allocated_bytes(destination))
         if partial_bytes > size:
             raise RuntimeError(f"File tải dở lớn hơn bản nguồn: {partial}")
         return destination.parent, max(0, size - partial_bytes)
@@ -314,7 +407,6 @@ def hf_xet_available():
 
 def download_with_hf_xet(repo_id, revision, filename, destination, python=sys.executable):
     stage_dir = destination.parent / f".hf-stage-{destination.name}"
-    shutil.rmtree(stage_dir, ignore_errors=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
     script = (
         "from pathlib import Path\n"
@@ -328,22 +420,22 @@ def download_with_hf_xet(repo_id, revision, filename, destination, python=sys.ex
     env["HF_XET_HIGH_PERFORMANCE"] = "1"
     env["HF_HUB_DISABLE_XET"] = "0"
     env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    try:
-        print(f"+ hf_xet (HF_XET_HIGH_PERFORMANCE=1) {repo_id}:{filename}", flush=True)
-        result = subprocess.run(
-            [python, "-c", script, repo_id, revision, filename, str(stage_dir)],
-            env=env, check=True, capture_output=True, text=True,
-        )
-        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        if not lines:
-            raise RuntimeError("hf_hub_download không trả đường dẫn file")
-        downloaded = Path(lines[-1])
-        if not downloaded.is_file() or downloaded.stat().st_size <= 1024 * 1024:
-            raise RuntimeError(f"File tải bằng hf_xet không hợp lệ: {downloaded}")
-        downloaded.replace(destination)
-        return "downloaded"
-    finally:
+    print(f"+ hf_xet (HF_XET_HIGH_PERFORMANCE=1) {repo_id}:{filename}", flush=True)
+    result = subprocess.run(
+        [python, "-c", script, repo_id, revision, filename, str(stage_dir)],
+        env=env, check=True, capture_output=True, text=True,
+    )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
         shutil.rmtree(stage_dir, ignore_errors=True)
+        raise RuntimeError("hf_hub_download không trả đường dẫn file")
+    downloaded = Path(lines[-1])
+    if not downloaded.is_file() or downloaded.stat().st_size <= 1024 * 1024:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise RuntimeError(f"File tải bằng hf_xet không hợp lệ: {downloaded}")
+    downloaded.replace(destination)
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    return "downloaded"
 
 
 def build_download_command(url, partial, use_aria2):
@@ -387,6 +479,7 @@ def download_locked(url, destination):
             return download_with_hf_xet(*hf_parts, destination)
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
             print(f"hf_xet lỗi cho {destination.name} ({error}); chuyển sang aria2c/curl", flush=True)
+            shutil.rmtree(destination.parent / f".hf-stage-{destination.name}", ignore_errors=True)
 
     use_aria2 = bool(shutil.which("aria2c"))
     if use_aria2:
@@ -418,6 +511,17 @@ def _file_allocated_bytes(path):
     return stat.st_size
 
 
+def _stage_allocated_bytes(destination):
+    stage_dir = destination.parent / f".hf-stage-{destination.name}"
+    if not stage_dir.is_dir():
+        return 0
+    total = 0
+    for child in stage_dir.rglob("*"):
+        if child.is_file() and child.parent.name != ".locks":
+            total += _file_allocated_bytes(child)
+    return total
+
+
 def _measure_pending_download_bytes(comfyui, pending_names, models):
     total = 0
     for name in pending_names:
@@ -430,11 +534,7 @@ def _measure_pending_download_bytes(comfyui, pending_names, models):
         partial = parent / f"{name}.part"
         if partial.is_file():
             total += _file_allocated_bytes(partial)
-        stage_dir = parent / f".hf-stage-{name}"
-        if stage_dir.is_dir():
-            for child in stage_dir.rglob("*"):
-                if child.is_file() and child.parent.name != ".locks":
-                    total += _file_allocated_bytes(child)
+        total += _stage_allocated_bytes(destination)
     return total
 
 
@@ -478,8 +578,10 @@ def download_models(comfyui, models, expected_bytes=0):
         name, (directory, url) = item
         destination = comfyui / "models" / directory / name
         state = download(url, destination)
-        completed += 1
-        emit_progress(22 + round(completed / max(total, 1) * 68), f"Model {completed}/{total}: {name}")
+        with _PROGRESS_LOCK:
+            completed += 1
+            done_count = completed
+        emit_progress(22 + round(done_count / max(total, 1) * 68), f"Model {done_count}/{total}: {name}")
         return {
             "name": name, "directory": directory, "path": str(destination),
             "bytes": destination.stat().st_size, "state": state, "url": url,
@@ -487,8 +589,9 @@ def download_models(comfyui, models, expected_bytes=0):
 
     # Start the main checkpoint immediately so smaller files can finish alongside it.
     ordered = sorted(models.items(), key=lambda item: item[1][0] != "diffusion_models")
-    workers = max(1, min(total, DOWNLOAD_WORKERS))
     use_hf_xet = hf_xet_available()
+    max_workers = HF_XET_WORKERS if use_hf_xet else DOWNLOAD_WORKERS
+    workers = max(1, min(total, max_workers))
     if use_hf_xet:
         downloader = f"hf_xet (HF_XET_HIGH_PERFORMANCE=1) + fallback aria2c x{ARIA2_CONNECTIONS}"
     elif shutil.which("aria2c"):
@@ -519,11 +622,22 @@ def comfy_executable():
     return str(beside_python) if beside_python.is_file() else shutil.which("comfy") or ""
 
 
+def scail2_comfyui_ready(comfyui):
+    nodes_scail = comfyui / "comfy_extras" / "nodes_scail.py"
+    nodes_sam3 = comfyui / "comfy_extras" / "nodes_sam3.py"
+    if not ((comfyui / "main.py").is_file() and nodes_scail.is_file() and nodes_sam3.is_file()):
+        return False
+    return "SCAIL2ColoredMask" in nodes_scail.read_text(encoding="utf-8", errors="replace")
+
+
 def environment_files_ready(comfyui):
     repositories = [comfyui, *(comfyui / "custom_nodes" / name for name in CUSTOM_NODES)]
     return (
-        (comfyui / "main.py").is_file()
-        and all(repo.is_dir() and not (repo / PENDING_REQUIREMENTS).exists() for repo in repositories)
+        scail2_comfyui_ready(comfyui)
+        and all(
+            repo.is_dir() and any(repo.iterdir()) and not (repo / PENDING_REQUIREMENTS).exists()
+            for repo in repositories
+        )
         and comfy_executable()
         and shutil.which("ffmpeg")
     )
@@ -554,10 +668,16 @@ def ensure_ffmpeg():
 def _clone_all_repositories(comfyui):
     custom_root = comfyui / "custom_nodes"
     custom_root.mkdir(parents=True, exist_ok=True)
+    if (comfyui / "main.py").is_file() and not scail2_comfyui_ready(comfyui):
+        print("ComfyUI hiện có chưa hỗ trợ SCAIL2 (thiếu SCAIL2ColoredMask); đang cập nhật lên bản mới nhất", flush=True)
     repos = [
-        ("https://github.com/Comfy-Org/ComfyUI.git", comfyui, not (comfyui / "main.py").is_file()),
+        ("https://github.com/Comfy-Org/ComfyUI.git", comfyui, not scail2_comfyui_ready(comfyui)),
         *[
-            (url, custom_root / name, not (custom_root / name).is_dir())
+            (
+                url,
+                custom_root / name,
+                not (custom_root / name).is_dir() or not any((custom_root / name).iterdir()),
+            )
             for name, url in CUSTOM_NODES.items()
         ],
     ]
@@ -568,19 +688,43 @@ def _clone_all_repositories(comfyui):
         list(pool.map(lambda item: sync_repository(item[0], item[1], missing=item[2]), missing_repos))
 
 
-def _install_pending_python_packages(comfyui):
-    if not comfy_executable():
-        pip_install(sys.executable, "comfy-cli>=1.24,<2")
+def _torch_constraint_lines(python):
+    probe = (
+        "import importlib.metadata as m\n"
+        "for pkg in ('torch', 'torchvision', 'torchaudio'):\n"
+        "    try:\n"
+        "        print(f'{pkg}=={m.version(pkg)}')\n"
+        "    except m.PackageNotFoundError:\n"
+        "        pass\n"
+    )
+    try:
+        result = subprocess.run([python, "-c", probe], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
+
+def _install_pending_python_packages(comfyui):
     repositories = [comfyui, *(comfyui / "custom_nodes" / name for name in CUSTOM_NODES)]
     pending_repos = [repo for repo in repositories if (repo / PENDING_REQUIREMENTS).is_file()]
-    req_args = []
+    install_args = []
+    if not comfy_executable():
+        install_args.append("comfy-cli>=1.24,<2")
     for repo in pending_repos:
         req = repo / "requirements.txt"
         if req.is_file():
-            req_args.extend(["-r", str(req)])
-    if req_args:
-        pip_install(sys.executable, *req_args)
+            install_args.extend(["-r", str(req)])
+    if install_args:
+        constraints = _torch_constraint_lines(sys.executable)
+        if constraints:
+            with tempfile.NamedTemporaryFile("w", suffix="-torch-constraints.txt", encoding="utf-8") as handle:
+                handle.write("\n".join(constraints) + "\n")
+                handle.flush()
+                pip_install(sys.executable, "-c", handle.name, *install_args)
+        else:
+            pip_install(sys.executable, *install_args)
     for repo in pending_repos:
         (repo / PENDING_REQUIREMENTS).unlink(missing_ok=True)
     return bool(pending_repos)
@@ -602,7 +746,7 @@ def ensure_environment(comfyui, timings=None):
 
             ensure_repository(
                 "https://github.com/Comfy-Org/ComfyUI.git", comfyui,
-                missing=not (comfyui / "main.py").is_file(),
+                missing=not scail2_comfyui_ready(comfyui),
             )
             ensure_ffmpeg()
             if not comfy_executable():
@@ -627,15 +771,21 @@ def install_models(comfyui, models, output_dir, timings):
     comfyui.parent.mkdir(parents=True, exist_ok=True)
     with (comfyui.parent / f".{comfyui.name}-scail2-setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        emit_progress(10, "Kiểm tra song song công cụ & clone ComfyUI + 5 custom nodes")
+        emit_progress(10, "Kiểm tra song song công cụ, uv/hf_xet & clone ComfyUI + 5 custom nodes")
         need_tools_or_repos = not (environment_files_ready(comfyui) and shutil.which("aria2c"))
         if need_tools_or_repos:
+            def prepare_python_tools():
+                ensure_torch(sys.executable)
+                ensure_fast_install_tools(sys.executable)
+
             with record_stage(timings, "dependencies_git"):
-                with ThreadPoolExecutor(max_workers=2) as pool:
+                with ThreadPoolExecutor(max_workers=3) as pool:
                     tools_future = pool.submit(ensure_system_tools)
                     repos_future = pool.submit(_clone_all_repositories, comfyui)
+                    py_tools_future = pool.submit(prepare_python_tools)
                     tools_future.result()
                     repos_future.result()
+                    py_tools_future.result()
 
         emit_progress(16, f"Kiểm tra ổ đĩa trước khi cài SageAttention & tải {len(models)} model")
         with record_stage(timings, "disk_check"):
@@ -768,7 +918,7 @@ def find_sage_wheel(filename):
     except (HTTPError, URLError, json.JSONDecodeError) as error:
         print(f"GitHub API wheel lookup fallback sang Atom/HTML ({error})", flush=True)
         return find_sage_wheel_from_releases_html(filename)
-    raise RuntimeError(f"Không tìm thấy wheel đã phát hành đúng cấu hình: {filename}")
+    return find_sage_wheel_from_releases_html(filename)
 
 
 def find_nvcc():

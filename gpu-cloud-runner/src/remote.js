@@ -18,11 +18,12 @@ export function expandCommand(template, context) {
     videos: (context.videos || []).map(shellQuote).join(' '),
     audios: (context.audios || []).map(shellQuote).join(' '),
     prompt: shellQuote(context.prompt || ''),
+    prop: shellQuote(context.prop || ''),
     runner: shellQuote(context.runner || ''),
     workflow: shellQuote(context.workflow || ''),
   };
 
-  return template.replace(/\{(input_dir|output_dir|images|videos|audios|prompt|runner|workflow)\}/g, (_, key) => replacements[key]);
+  return template.replace(/\{(input_dir|output_dir|images|videos|audios|prompt|prop|runner|workflow)\}/g, (_, key) => replacements[key]);
 }
 
 export function validateRemoteBase(remoteBase) {
@@ -187,7 +188,9 @@ export function buildMiniMaxH3CommandTemplate({
   ratio = '',
   refSize = 'max',
   guideFirst = false,
+  hasVideos = false,
   hasAudios = false,
+  realismLora = 0,
 } = {}) {
   const numericDuration = Number(duration);
   if (!Number.isFinite(numericDuration) || numericDuration < 1 || numericDuration > 20) {
@@ -210,10 +213,15 @@ export function buildMiniMaxH3CommandTemplate({
   if (cleanTask === 'ref2va') {
     parts.push(`--ref-size ${cleanRefSize}`);
     if (guideFirst) parts.push('--guide-first');
+    if (hasVideos) parts.push('--videos {videos}');
     if (hasAudios) parts.push('--audios {audios}');
   }
   if (/^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(String(ratio || '').trim())) {
     parts.push(`--ratio ${shellQuote(String(ratio).trim())}`);
+  }
+  const numericRealism = Number(realismLora || 0);
+  if (Number.isFinite(numericRealism) && numericRealism > 0) {
+    parts.push(`--realism-lora ${numericRealism}`);
   }
   parts.push('--output-dir {output_dir}');
   return `${selector}; ${parts.join(' ')}`;
@@ -248,4 +256,148 @@ export function parseDataUrlOrBase64(input, fallbackName = 'image.png') {
     return { buffer: Buffer.from(input.data), mimeType, originalname: safeName(name) };
   }
   throw new Error('Định dạng ảnh input không hợp lệ (hỗ trợ URL, data URI hoặc base64)');
+}
+
+export function buildDetachedLaunchCommand({ remoteJobDir, tag = 'main', command }) {
+  const safeTag = String(tag || 'main').replace(/[^A-Za-z0-9_-]/g, '_') || 'main';
+  const scriptFile = `${remoteJobDir}/.runner-${safeTag}.sh`;
+  const logFile = `${remoteJobDir}/.runner-${safeTag}.log`;
+  const pidFile = `${remoteJobDir}/.runner-${safeTag}.pid`;
+  const exitFile = `${remoteJobDir}/.runner-${safeTag}.exit`;
+  const qDir = shellQuote(remoteJobDir);
+  const qScript = shellQuote(scriptFile);
+  const qLog = shellQuote(logFile);
+  const qPid = shellQuote(pidFile);
+  const qExit = shellQuote(exitFile);
+  const qExitTmp = shellQuote(`${exitFile}.tmp`);
+
+  const scriptBody = [
+    '#!/usr/bin/env bash',
+    `cd ${qDir} || exit 1`,
+    'write_exit() {',
+    '  local status=$?',
+    `  printf '%s\\n' "$status" > ${qExitTmp} && mv ${qExitTmp} ${qExit}`,
+    '}',
+    'trap write_exit EXIT',
+    String(command || ''),
+    '',
+  ].join('\n');
+  const encoded = Buffer.from(scriptBody, 'utf8').toString('base64');
+
+  const launchCommand = [
+    `mkdir -p ${qDir}`,
+    `rm -f ${qExit} ${qPid}`,
+    `: > ${qLog}`,
+    `printf '%s' ${shellQuote(encoded)} | (base64 -d 2>/dev/null || base64 -D) > ${qScript}`,
+    `chmod +x ${qScript}`,
+    `if command -v setsid >/dev/null 2>&1; then nohup setsid bash ${qScript} </dev/null >${qLog} 2>&1 & else nohup bash ${qScript} </dev/null >${qLog} 2>&1 & fi`,
+    `echo $! > ${qPid}`,
+  ].join(' && ');
+
+  return { scriptFile, logFile, pidFile, exitFile, scriptBody, launchCommand };
+}
+
+export function buildDetachedFollowCommand({ logFile, pidFile, exitFile, byteOffset = 0 }) {
+  const startByte = Math.max(0, Math.floor(Number(byteOffset) || 0)) + 1;
+  const qLog = shellQuote(logFile);
+  const qPid = shellQuote(pidFile);
+  const qExit = shellQuote(exitFile);
+  const qExitTmp = shellQuote(`${exitFile}.tmp`);
+
+  return [
+    `if [ ! -f ${qLog} ] && [ ! -f ${qExit} ] && [ ! -f ${qPid} ]; then exit 2; fi`,
+    `tail -c +${startByte} -f ${qLog} 2>/dev/null &`,
+    'TAIL_PID=$!',
+    'trap \'kill "$TAIL_PID" 2>/dev/null || true\' EXIT INT TERM',
+    `while [ ! -f ${qExit} ]; do`,
+    `  if [ -f ${qPid} ]; then`,
+    `    RPID=$(cat ${qPid} 2>/dev/null || true)`,
+    `    if [ -n "$RPID" ] && ! kill -0 "$RPID" 2>/dev/null && [ ! -f ${qExit} ]; then`,
+    '      sleep 0.5',
+    `      if [ ! -f ${qExit} ]; then printf '137\\n' > ${qExitTmp} && mv ${qExitTmp} ${qExit}; break; fi`,
+    '    fi',
+    '  fi',
+    '  sleep 1',
+    'done',
+    'sleep 0.4',
+    'kill "$TAIL_PID" 2>/dev/null || true',
+    'wait "$TAIL_PID" 2>/dev/null || true',
+  ].join('\n');
+}
+
+export function buildDetachedTailCommand({ logFile, byteOffset = 0 }) {
+  const startByte = Math.max(0, Math.floor(Number(byteOffset) || 0)) + 1;
+  return `tail -c +${startByte} ${shellQuote(logFile)} 2>/dev/null || true`;
+}
+
+export function buildDetachedStopCommand({ pidFile }) {
+  const qPid = shellQuote(pidFile);
+  return [
+    `if [ -f ${qPid} ]; then`,
+    `  RPID=$(cat ${qPid} 2>/dev/null || true)`,
+    '  if [ -n "$RPID" ]; then',
+    '    kill -TERM -- -"$RPID" 2>/dev/null || kill -TERM "$RPID" 2>/dev/null || true',
+    '  fi',
+    'fi',
+  ].join('\n');
+}
+
+export function isTransientSshFailure(code, stderr = '') {
+  if (code === 255) return true;
+  return /connection reset|broken pipe|operation timed out|connection timed out|network is unreachable|no route to host|kex_exchange_identification|connection closed/i.test(String(stderr || ''));
+}
+
+const VIDEO_OUTPUT_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi']);
+
+export function formatLocalDateTime24h(date = new Date()) {
+  const pad2 = (value) => String(value).padStart(2, '0');
+  const day = pad2(date.getDate());
+  const month = pad2(date.getMonth() + 1);
+  const year = String(date.getFullYear()).padStart(4, '0');
+  const hours = pad2(date.getHours());
+  const minutes = pad2(date.getMinutes());
+  return `${day}-${month}-${year}-${hours}-${minutes}`;
+}
+
+export function createUniqueTimestampId(isTaken, date = new Date()) {
+  const base = formatLocalDateTime24h(date);
+  if (!isTaken(base)) return base;
+  for (let suffix = 2; suffix < 10000; suffix += 1) {
+    const candidate = `${base}-${suffix}`;
+    if (!isTaken(candidate)) return candidate;
+  }
+  throw new Error('Không tạo được tên thư mục output duy nhất');
+}
+
+export function isVideoOutputName(filePath) {
+  return VIDEO_OUTPUT_EXTENSIONS.has(path.posix.extname(String(filePath || '').replaceAll('\\', '/')).toLowerCase());
+}
+
+export function planVideoOutputRenames(outputs = [], timestamp) {
+  const normalizedTimestamp = String(timestamp || '').trim();
+  if (!normalizedTimestamp) return [];
+  const videoItems = outputs.filter((item) => typeof item?.name === 'string' && isVideoOutputName(item.name));
+  const countsByDir = new Map();
+  for (const item of videoItems) {
+    const dir = path.posix.dirname(item.name.replaceAll('\\', '/'));
+    countsByDir.set(dir, (countsByDir.get(dir) || 0) + 1);
+  }
+  const existingNames = new Set(outputs.map((item) => String(item?.name || '').replaceAll('\\', '/')));
+  const renames = [];
+  for (const item of videoItems) {
+    const rel = item.name.replaceAll('\\', '/');
+    const dir = path.posix.dirname(rel);
+    const ext = path.posix.extname(rel);
+    const base = path.posix.basename(rel);
+    const countInDir = countsByDir.get(dir) || 1;
+    const candidateBase = countInDir === 1
+      ? `${normalizedTimestamp}${ext}`
+      : (base.startsWith(`${normalizedTimestamp}-`) ? base : `${normalizedTimestamp}-${base}`);
+    const nextRel = dir === '.' ? candidateBase : `${dir}/${candidateBase}`;
+    if (nextRel === rel || existingNames.has(nextRel)) continue;
+    existingNames.delete(rel);
+    existingNames.add(nextRel);
+    renames.push({ from: rel, to: nextRel });
+  }
+  return renames;
 }

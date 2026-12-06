@@ -40,8 +40,20 @@ DEFAULT_TURBO_STEPS = DEFAULT_FL2V_TURBO_STEPS
 
 
 def normalize_ref_prompt(prompt):
-    """Convert Toonflow `{{ref N}}` placeholders into MiniMax H3 `<Picture N>` tags."""
-    return re.sub(r"\{\{ref\s+(\d+)\}\}", r"<Picture \1>", prompt)
+    """Convert Toonflow `{{ref N}}` / `{{video N}}` / `{{audio N}}` placeholders into MiniMax H3 tags."""
+    text = re.sub(r"\{\{ref\s+(\d+)\}\}", r"<Picture \1>", prompt)
+    text = re.sub(r"\{\{video\s+(\d+)\}\}", r"<Video \1>", text)
+    return re.sub(r"\{\{audio\s+(\d+)\}\}", r"<Audio \1>", text)
+
+
+def apply_realism_prompt_trigger(prompt, realism_strength=0.0):
+    """Ensure fal/MiniMax-H3-Realism-People-LoRA's trigger `r34l1sm` is present when enabled."""
+    text = str(prompt or "").strip()
+    if float(realism_strength or 0.0) <= 0.0:
+        return text
+    if re.search(r"\br34l1sm\b", text, flags=re.IGNORECASE):
+        return text
+    return f"r34l1sm, {text}" if text else "r34l1sm"
 
 
 def ratio_to_size(ratio_text):
@@ -170,9 +182,11 @@ def build_api_prompt(
     output_prefix,
     task="fl2va",
     turbo=False,
+    realism_strength=0.0,
     first_frame_name=None,
     last_frame_name=None,
     ref_image_names=None,
+    ref_video_names=None,
     ref_audio_names=None,
     ref_size="max",
     guide_first=False,
@@ -181,6 +195,7 @@ def build_api_prompt(
         raise ValueError(f"Task không hợp lệ: {task}")
     profile = installer.PRECISION_PROFILES[precision]
     lora_name = installer.TURBO_LORA_FL2V_NAME if task == "fl2va" else installer.TURBO_LORA_REF2V_NAME
+    effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
     graph = {
         "1": {
             "class_type": "UNETLoader",
@@ -212,19 +227,29 @@ def build_api_prompt(
         graph["5"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
-                "model": ["1", 0],
+                "model": [model_node, 0],
                 "lora_name": lora_name,
                 "strength_model": 1.0,
             },
         }
         model_node = "5"
+    if float(realism_strength or 0.0) > 0.0:
+        graph["19"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_node, 0],
+                "lora_name": installer.REALISM_LORA_NAME,
+                "strength_model": float(realism_strength),
+            },
+        }
+        model_node = "19"
 
     conditioning_node = ["8", 0]
     if task == "fl2va":
         h3_inputs = {
             "clip": ["2", 0],
             "vae": ["3", 0],
-            "prompt": prompt,
+            "prompt": effective_prompt,
             "width": int(width),
             "height": int(height),
             "length": int(length),
@@ -250,6 +275,9 @@ def build_api_prompt(
         refs = list(ref_image_names or [])
         if len(refs) > 9:
             raise ValueError("MiniMax H3 Ref2VA nhận tối đa 9 ảnh tham chiếu")
+        video_refs = list(ref_video_names or [])
+        if len(video_refs) > 3:
+            raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 video tham chiếu")
         audio_refs = list(ref_audio_names or [])
         if len(audio_refs) > 3:
             raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 audio tham chiếu")
@@ -257,7 +285,7 @@ def build_api_prompt(
             "clip": ["2", 0],
             "vae": ["3", 0],
             "audio_vae": ["4", 0],
-            "prompt": normalize_ref_prompt(prompt),
+            "prompt": normalize_ref_prompt(effective_prompt),
             "width": int(width),
             "height": int(height),
             "length": int(length),
@@ -270,6 +298,13 @@ def build_api_prompt(
                 "inputs": {"image": image_name},
             }
             r2v_inputs[f"ref_images.ref_image_{idx}"] = [node_id, 0]
+        for idx, video_name in enumerate(video_refs):
+            node_id = str(40 + idx)
+            graph[node_id] = {
+                "class_type": "LoadVideo",
+                "inputs": {"file": video_name},
+            }
+            r2v_inputs[f"ref_videos.ref_video_{idx}"] = [node_id, 0]
         for idx, audio_name in enumerate(audio_refs):
             node_id = str(30 + idx)
             graph[node_id] = {
@@ -597,11 +632,13 @@ def parse_args():
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--task", choices=["fl2va", "ref2va"], default="fl2va")
     parser.add_argument("--images", nargs="*", default=[])
+    parser.add_argument("--videos", nargs="*", default=[])
     parser.add_argument("--audios", nargs="*", default=[])
     parser.add_argument("--prompt", default="")
     parser.add_argument("--duration", type=float, default=DEFAULT_DURATION_SECONDS)
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--turbo", action="store_true")
+    parser.add_argument("--realism-lora", type=float, default=0.0)
     parser.add_argument("--precision", choices=["auto", "int8", "fp8"], default="auto")
     parser.add_argument("--ref-size", choices=["max", "match"], default="max")
     parser.add_argument("--guide-first", action="store_true")
@@ -624,6 +661,14 @@ def main():
     for path in image_paths:
         if not path.is_file():
             raise RuntimeError(f"Không tìm thấy ảnh input: {path}")
+    video_paths = [Path(item).expanduser().resolve() for item in args.videos]
+    if video_paths and args.task != "ref2va":
+        raise RuntimeError("Chỉ chế độ MiniMax H3 Ref2VA mới hỗ trợ video tham chiếu (--videos)")
+    if len(video_paths) > 3:
+        raise RuntimeError("MiniMax H3 Ref2VA chỉ nhận tối đa 3 video tham chiếu (<Video 1>..3)")
+    for path in video_paths:
+        if not path.is_file():
+            raise RuntimeError(f"Không tìm thấy video input: {path}")
     audio_paths = [Path(item).expanduser().resolve() for item in args.audios]
     if audio_paths and args.task != "ref2va":
         raise RuntimeError("Chỉ chế độ MiniMax H3 Ref2VA mới hỗ trợ audio khoá giọng (--audios)")
@@ -637,17 +682,22 @@ def main():
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     prompt_text = args.prompt.strip()
-    if not prompt_text and not image_paths:
-        raise RuntimeError("Cần nhập Prompt khi chạy không có ảnh tham chiếu (T2VA)")
+    if not prompt_text and not image_paths and not video_paths and not audio_paths:
+        raise RuntimeError("Cần nhập Prompt khi chạy không có ảnh/video/audio tham chiếu (T2VA)")
     if not prompt_text:
+        default_ref_tag = "<Picture 1>" if image_paths else ("<Video 1>" if video_paths else "<Audio 1>")
         prompt_text = (
-            "Cinematic dramatic continuation starting naturally from <Picture 1>, "
+            f"Cinematic dramatic continuation starting naturally from {default_ref_tag}, "
             "keeping character identity consistent, smooth camera movement and natural room ambience."
             if args.task == "ref2va"
             else "Cinematic dramatic continuation starting naturally from the first frame, "
             "smooth controlled camera movement, realistic lighting and facial expressions, "
             "with synchronized natural room ambience."
         )
+
+    realism_strength = float(args.realism_lora or 0.0)
+    if not 0.0 <= realism_strength <= 2.0:
+        raise RuntimeError("--realism-lora phải nằm trong khoảng 0.0–2.0")
 
     timings = {}
     with installer.record_stage(timings, "setup"):
@@ -656,6 +706,7 @@ def main():
             output_dir,
             precision=args.precision,
             include_turbo=args.turbo,
+            include_realism=realism_strength > 0.0,
             task=args.task,
             timings=timings,
         )
@@ -681,6 +732,7 @@ def main():
     first_frame_name = None
     last_frame_name = None
     ref_image_names = []
+    ref_video_names = []
     ref_audio_names = []
     if args.task == "fl2va":
         if len(image_paths) >= 1:
@@ -699,6 +751,11 @@ def main():
             shutil.copy2(path, target)
             copied_inputs.append(target)
             ref_image_names.append(target.name)
+        for idx, path in enumerate(video_paths):
+            target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}{path.suffix.lower() or '.mp4'}"
+            shutil.copy2(path, target)
+            copied_inputs.append(target)
+            ref_video_names.append(target.name)
         for idx, path in enumerate(audio_paths):
             target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-audio{idx}{path.suffix.lower() or '.wav'}"
             shutil.copy2(path, target)
@@ -719,9 +776,11 @@ def main():
         output_prefix=(relative_output / f"MINIMAX_H3_{task_tag}_{mode_tag}").as_posix(),
         task=args.task,
         turbo=args.turbo,
+        realism_strength=realism_strength,
         first_frame_name=first_frame_name,
         last_frame_name=last_frame_name,
         ref_image_names=ref_image_names,
+        ref_video_names=ref_video_names,
         ref_audio_names=ref_audio_names,
         ref_size=args.ref_size,
         guide_first=args.guide_first,
@@ -729,13 +788,15 @@ def main():
     prompt_dump = output_dir / "minimax-h3-api-prompt.json"
     prompt_dump.write_text(json.dumps(api_prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     ref_desc = (
-        f"refs={len(ref_image_names)} ({args.ref_size}{', guide-first' if args.guide_first else ''}), audios={len(ref_audio_names)}"
+        f"refs={len(ref_image_names)} ({args.ref_size}{', guide-first' if args.guide_first else ''}), "
+        f"videos={len(ref_video_names)}, audios={len(ref_audio_names)}"
         if args.task == "ref2va"
         else f"first={first_frame_name or '-'} · last={last_frame_name or '-'}"
     )
+    realism_desc = f"realism={realism_strength:.2f}" if realism_strength > 0 else "realism=off"
     print(
         f"MiniMax H3 {task_tag} {mode_tag} · {precision.upper()} · {width}x{height} · {length} frames ({length / FPS:.2f}s @ {FPS}fps) · "
-        f"{steps} steps · seed={seed} · {ref_desc}",
+        f"{steps} steps · {realism_desc} · seed={seed} · {ref_desc}",
         flush=True,
     )
 
@@ -774,6 +835,7 @@ def main():
             "precision": precision,
             "sageattention": sage_enabled,
             "turbo": args.turbo,
+            "realism_lora_strength": realism_strength,
             "width": width,
             "height": height,
             "length_frames": length,
@@ -783,6 +845,7 @@ def main():
             "first_frame": image_paths[0].name if args.task == "fl2va" and len(image_paths) >= 1 else None,
             "last_frame": image_paths[1].name if args.task == "fl2va" and len(image_paths) == 2 else None,
             "ref_images": [p.name for p in image_paths] if args.task == "ref2va" else [],
+            "ref_videos": [p.name for p in video_paths] if args.task == "ref2va" else [],
             "ref_audios": [p.name for p in audio_paths] if args.task == "ref2va" else [],
             "guide_first": bool(args.guide_first) if args.task == "ref2va" else False,
             "outputs": outputs,

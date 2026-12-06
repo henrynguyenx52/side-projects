@@ -255,6 +255,193 @@ class Scail2InstallerTest(unittest.TestCase):
             INSTALLER.install_sageattention("python3")
         run.assert_not_called()
 
+    def test_find_sage_wheel_falls_back_to_html_when_api_lacks_asset(self):
+        payload = json.dumps([{"assets": [{"name": "other.whl"}]}]).encode()
+        expected = ("https://github.com/pixeloven/SageAttention-Wheels/releases/download/v1/target.whl", None)
+        with patch.object(INSTALLER, "urlopen", side_effect=lambda *a, **k: BytesIO(payload)), patch.object(
+            INSTALLER, "find_sage_wheel_from_releases_html", return_value=expected
+        ) as html_lookup:
+            self.assertEqual(INSTALLER.find_sage_wheel("target.whl"), expected)
+            html_lookup.assert_called_once_with("target.whl")
+
+    def test_preserves_hf_xet_stage_on_failure_and_counts_in_disk_space(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            models_dir = comfy / "models" / "vae"
+            models_dir.mkdir(parents=True)
+            out = root / "out"
+            out.mkdir()
+            dest = models_dir / "vae.safetensors"
+            stage_dir = models_dir / ".hf-stage-vae.safetensors"
+            cache_file = stage_dir / ".cache" / "huggingface" / "download" / "chunk.bin"
+            cache_file.parent.mkdir(parents=True)
+            cache_file.write_bytes(b"x" * (3 * 2**20))
+
+            with patch.object(INSTALLER.subprocess, "run", side_effect=RuntimeError("network drop")):
+                with self.assertRaisesRegex(RuntimeError, "network drop"):
+                    INSTALLER.download_with_hf_xet("repo/id", "main", "vae.safetensors", dest)
+            self.assertTrue(cache_file.is_file())
+
+            required = INSTALLER.OUTPUT_RESERVE_BYTES + 5 * 2**20
+            with patch.object(INSTALLER, "model_remote_size", return_value=8 * 2**20), patch.object(
+                INSTALLER.shutil, "disk_usage"
+            ) as disk:
+                disk.return_value.free = required
+                remaining = INSTALLER.check_model_disk_space(comfy, {"vae.safetensors": ("vae", "url")}, out)
+            self.assertEqual(remaining, 5 * 2**20)
+
+    def test_install_pending_python_packages_combines_comfy_cli_and_pins_torch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            node = comfy / "custom_nodes" / "ComfyUI-KJNodes"
+            comfy.mkdir(parents=True)
+            node.mkdir(parents=True)
+            (comfy / "requirements.txt").write_text("einops\n", encoding="utf-8")
+            (node / "requirements.txt").write_text("scipy\n", encoding="utf-8")
+            (comfy / INSTALLER.PENDING_REQUIREMENTS).touch()
+            (node / INSTALLER.PENDING_REQUIREMENTS).touch()
+
+            recorded = []
+
+            def fake_pip(_python, *args, **_kwargs):
+                recorded.append(args)
+                c_idx = args.index("-c")
+                self.assertIn("torch==2.6.0+cu124", Path(args[c_idx + 1]).read_text(encoding="utf-8"))
+
+            with patch.object(INSTALLER, "comfy_executable", return_value=""), patch.object(
+                INSTALLER, "_torch_constraint_lines", return_value=["torch==2.6.0+cu124"]
+            ), patch.object(INSTALLER, "pip_install", side_effect=fake_pip):
+                ran = INSTALLER._install_pending_python_packages(comfy)
+
+            self.assertTrue(ran)
+            self.assertEqual(len(recorded), 1)
+            self.assertIn("comfy-cli>=1.24,<2", recorded[0])
+            self.assertEqual(recorded[0].count("-r"), 2)
+            self.assertFalse((comfy / INSTALLER.PENDING_REQUIREMENTS).exists())
+            self.assertFalse((node / INSTALLER.PENDING_REQUIREMENTS).exists())
+
+    def test_install_models_runs_tools_repos_and_python_bootstrap_in_parallel(self):
+        barrier = Barrier(3)
+
+        def fake_tools():
+            barrier.wait(timeout=5)
+
+        def fake_repos(_comfy):
+            barrier.wait(timeout=5)
+
+        def fake_torch(_py):
+            barrier.wait(timeout=5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            out = Path(directory) / "out"
+            out.mkdir()
+            with patch.multiple(
+                INSTALLER,
+                reexec_with_torch_python_if_available=lambda: None,
+                environment_files_ready=lambda _c: False,
+                ensure_system_tools=fake_tools,
+                _clone_all_repositories=fake_repos,
+                ensure_torch=fake_torch,
+                ensure_fast_install_tools=lambda _py: None,
+                check_model_disk_space=lambda *_a: 0,
+                _install_pending_python_packages=lambda _c: False,
+                install_sageattention=lambda _py: None,
+                download_models=lambda *_a, **_kw: [],
+            ):
+                res = INSTALLER.install_models(comfy, {"m.safetensors": ("vae", "https://example.invalid/m")}, out, {})
+            self.assertEqual(res, [])
+
+
+    def test_sync_repository_handles_non_empty_destination_with_custom_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source-repo"
+            source.mkdir()
+            INSTALLER.subprocess.run(["git", "init", "-b", "master", str(source)], check=True, capture_output=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "config", "user.email", "t@example.com"], check=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "main.py").write_text("print('ok')\n", encoding="utf-8")
+            (source / "custom_nodes").mkdir()
+            (source / "custom_nodes" / "keep.txt").write_text("base\n", encoding="utf-8")
+            INSTALLER.subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "commit", "-m", "init"], check=True, capture_output=True)
+
+            comfy = root / "ComfyUI"
+            existing_node = comfy / "custom_nodes" / "ComfyUI-KJNodes"
+            existing_node.mkdir(parents=True)
+            (existing_node / "node.py").write_text("x = 1\n", encoding="utf-8")
+
+            INSTALLER.sync_repository(str(source), comfy, missing=True)
+            self.assertTrue((comfy / "main.py").is_file())
+            self.assertTrue((comfy / "custom_nodes" / "keep.txt").is_file())
+            self.assertTrue((existing_node / "node.py").is_file())
+            self.assertTrue((comfy / INSTALLER.PENDING_REQUIREMENTS).is_file())
+
+    def test_sync_repository_upgrades_single_tag_shallow_clone_to_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source-repo"
+            source.mkdir()
+            INSTALLER.subprocess.run(["git", "init", "-b", "master", str(source)], check=True, capture_output=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "config", "user.email", "t@example.com"], check=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "main.py").write_text("v1\n", encoding="utf-8")
+            INSTALLER.subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "commit", "-m", "v0.22.0"], check=True, capture_output=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "tag", "v0.22.0"], check=True)
+
+            (source / "main.py").write_text("v2\n", encoding="utf-8")
+            (source / "comfy_extras").mkdir()
+            (source / "comfy_extras" / "nodes_scail.py").write_text("class SCAIL2ColoredMask: pass\n", encoding="utf-8")
+            (source / "comfy_extras" / "nodes_sam3.py").write_text("class SAM3_VideoTrack: pass\n", encoding="utf-8")
+            INSTALLER.subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+            INSTALLER.subprocess.run(["git", "-C", str(source), "commit", "-m", "v0.46.0"], check=True, capture_output=True)
+
+            comfy = root / "ComfyUI"
+            INSTALLER.subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", "v0.22.0", f"file://{source}", str(comfy)],
+                check=True, capture_output=True,
+            )
+            self.assertFalse(INSTALLER.scail2_comfyui_ready(comfy))
+
+            INSTALLER.sync_repository(f"file://{source}", comfy, missing=True)
+            self.assertEqual((comfy / "main.py").read_text(encoding="utf-8"), "v2\n")
+            self.assertTrue(INSTALLER.scail2_comfyui_ready(comfy))
+
+    def test_detects_outdated_comfyui_without_scail2_nodes_and_triggers_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            comfy.mkdir()
+            (comfy / "main.py").write_text("", encoding="utf-8")
+            for name in INSTALLER.CUSTOM_NODES:
+                node_dir = comfy / "custom_nodes" / name
+                node_dir.mkdir(parents=True)
+                (node_dir / "nodes.py").write_text("", encoding="utf-8")
+
+            with patch.object(INSTALLER, "comfy_executable", return_value="comfy"), patch.object(
+                INSTALLER.shutil, "which", return_value="/usr/bin/ffmpeg"
+            ):
+                self.assertFalse(INSTALLER.environment_files_ready(comfy))
+
+                synced = []
+                with patch.object(INSTALLER, "sync_repository", side_effect=lambda url, dst, missing: synced.append((url, dst, missing))):
+                    INSTALLER._clone_all_repositories(comfy)
+                self.assertEqual(synced, [("https://github.com/Comfy-Org/ComfyUI.git", comfy, True)])
+
+                extras = comfy / "comfy_extras"
+                extras.mkdir()
+                (extras / "nodes_scail.py").write_text("class SCAIL2ColoredMask: pass\n", encoding="utf-8")
+                (extras / "nodes_sam3.py").write_text("class SAM3_VideoTrack: pass\n", encoding="utf-8")
+                self.assertTrue(INSTALLER.environment_files_ready(comfy))
+
+    def test_v51_and_v52_20s_workflow_models_match_manifest(self):
+        for filename in ("SCAIL2_V51_QUALITY_20S.json", "SCAIL2_V52_4090_20S.json", "SCAIL2_V53_4090_20S.json"):
+            workflow = SCRIPT.parents[2] / filename
+            models = INSTALLER.workflow_models(workflow)
+            self.assertEqual(set(models), set(INSTALLER.MODEL_SPECS.keys()))
+
 
 if __name__ == "__main__":
     unittest.main()

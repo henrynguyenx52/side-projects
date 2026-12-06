@@ -1,20 +1,30 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import {
+  buildDetachedFollowCommand,
+  buildDetachedLaunchCommand,
+  buildDetachedStopCommand,
+  buildDetachedTailCommand,
   buildMiniMaxH3CommandTemplate,
   createLineReader,
+  createUniqueTimestampId,
   expandCommand,
+  formatLocalDateTime24h,
+  isTransientSshFailure,
   normalizeVideoApiModel,
   parseAigcProgressLine,
   parseDataUrlOrBase64,
   parseSshCommand,
   pickPrimaryVideoOutput,
+  planVideoOutputRenames,
   safeName,
   shellQuote,
   validateRemoteBase,
@@ -34,16 +44,23 @@ const scail2InstallerPath = path.join(rootDir, 'remote', 'scail2_installer.py');
 const scail2PipelinePath = path.join(rootDir, 'remote', 'scail2_pipeline.py');
 const scail2WorkflowFilename = '22_v4.6_full_15s_fast_low_memory.json';
 const scail2WorkflowPath = path.resolve(rootDir, '..', scail2WorkflowFilename);
-const scail2ExtendedWorkflowFilename = '22_v4.6_full_20s_fast_low_memory.json';
+const scail2ExtendedWorkflowFilename = 'SCAIL2_V52_4090_20S.json';
+const scail2V53WorkflowFilename = 'SCAIL2_V53_4090_20S.json';
 const scail2FullWorkflowFilename = '22_v4.6_full_15s_fast.json';
 const scail2FullWorkflowPath = path.resolve(rootDir, '..', scail2FullWorkflowFilename);
 const scail2FullPipelinePath = path.join(rootDir, 'remote', 'scail2_full_pipeline.py');
-const scail2RunPresets = ['scail2_run', 'scail2_run_20s', 'scail2_full'];
+const scail2RunPresets = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'];
 const scail2InstallPresets = ['scail2_install', 'scail2_full_install'];
 const minimaxH3InstallerPath = path.join(rootDir, 'remote', 'minimax_h3_installer.py');
 const minimaxH3PipelinePath = path.join(rootDir, 'remote', 'minimax_h3_pipeline.py');
+const minimaxH3CharacterSwapPipelinePath = path.join(rootDir, 'remote', 'minimax_h3_character_swap_pipeline.py');
+const seedvr2UpscalePipelinePath = path.join(rootDir, 'remote', 'seedvr2_upscale_pipeline.py');
+const flashvsrUpscalePipelinePath = path.join(rootDir, 'remote', 'flashvsr_upscale_pipeline.py');
 const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
 const minimaxH3Ref2vaPresets = ['minimax_h3_ref2va', 'minimax_h3_ref2va_turbo'];
+const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
+const seedvr2Presets = ['seedvr2_upscale'];
+const flashvsrPresets = ['flashvsr_upscale'];
 const minimaxH3RunPresets = [...minimaxH3Fl2vaPresets, ...minimaxH3Ref2vaPresets];
 const minimaxH3InstallPresets = ['minimax_h3_install', 'minimax_h3_install_all'];
 await fsp.mkdir(outputRoot, { recursive: true });
@@ -158,13 +175,40 @@ function setStatus(job, status, extra = {}) {
   for (const response of job.listeners) response.write(`data: ${JSON.stringify({ type: 'status', job: publicJob(job) })}\n\n`);
 }
 
+const MAX_SSH_RECONNECT_ATTEMPTS = 120;
+const MAX_SCP_RETRY_ATTEMPTS = 8;
+let activeJobCount = 0;
+let caffeinateChild = null;
+
+function retainMacAwake() {
+  activeJobCount += 1;
+  if (process.platform !== 'darwin' || caffeinateChild) return;
+  try {
+    // Prevent idle sleep while screen is off; manual lid-close sleep is handled via detached GPU + reconnect.
+    caffeinateChild = spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
+    caffeinateChild.on('error', () => { caffeinateChild = null; });
+    caffeinateChild.on('exit', () => { caffeinateChild = null; });
+  } catch {
+    caffeinateChild = null;
+  }
+}
+
+function releaseMacAwake() {
+  activeJobCount = Math.max(0, activeJobCount - 1);
+  if (activeJobCount === 0 && caffeinateChild && caffeinateChild.exitCode === null) {
+    caffeinateChild.kill('SIGTERM');
+    caffeinateChild = null;
+  }
+}
+
 function sshArgs(config) {
   const args = [
     '-p', String(config.port),
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=15',
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
+    '-o', 'TCPKeepAlive=yes',
+    '-o', 'ServerAliveInterval=30',
+    '-o', 'ServerAliveCountMax=6',
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'Compression=no',
     '-o', 'IPQoS=throughput',
@@ -178,8 +222,9 @@ function scpArgs(config) {
     '-P', String(config.port),
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=15',
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
+    '-o', 'TCPKeepAlive=yes',
+    '-o', 'ServerAliveInterval=30',
+    '-o', 'ServerAliveCountMax=6',
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'Compression=no',
     '-o', 'IPQoS=throughput',
@@ -188,11 +233,11 @@ function scpArgs(config) {
   return args;
 }
 
-function runProcess(program, args, onStdout = () => { }, onStderr = () => { }, job = null) {
+function runProcess(program, args, onStdout = () => { }, onStderr = () => { }, job = null, rawStdout = false) {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     if (job) job.activeChild = child;
-    child.stdout.on('data', (data) => onStdout(data.toString()));
+    child.stdout.on('data', (data) => onStdout(rawStdout ? data : data.toString()));
     child.stderr.on('data', (data) => onStderr(data.toString()));
     child.once('error', (err) => {
       if (job && job.activeChild === child) job.activeChild = null;
@@ -205,12 +250,56 @@ function runProcess(program, args, onStdout = () => { }, onStderr = () => { }, j
   });
 }
 
-function execRemote(config, command, onStdout = () => { }, onStderr = () => { }, job = null) {
+function execRemote(config, command, onStdout = () => { }, onStderr = () => { }, job = null, rawStdout = false) {
   const target = `${config.username}@${config.host}`;
-  return runProcess('ssh', [...sshArgs(config), target, command], onStdout, onStderr, job);
+  return runProcess('ssh', [...sshArgs(config), target, command], onStdout, onStderr, job, rawStdout);
 }
 
-async function execRemoteJob(job, command) {
+function cancellableSleep(job, delayMs) {
+  if (job?.cancelled) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (job) job.wakeCancel = null;
+      resolve();
+    }, delayMs);
+    if (job) {
+      job.wakeCancel = () => {
+        clearTimeout(timer);
+        job.wakeCancel = null;
+        resolve();
+      };
+    }
+  });
+}
+
+async function execRemoteWithRetry(job, command, onStdout = () => { }, rawStdout = false) {
+  let attempt = 0;
+  while (!job.cancelled) {
+    let stderr = '';
+    const result = await execRemote(
+      job.ssh,
+      command,
+      onStdout,
+      (chunk) => { stderr += chunk; },
+      job,
+      rawStdout,
+    );
+    if (job.cancelled || result.code === 0) return { ...result, stderr };
+    if (!isTransientSshFailure(result.code, stderr) || attempt >= MAX_SSH_RECONNECT_ATTEMPTS) {
+      return { ...result, stderr };
+    }
+    attempt += 1;
+    if (attempt === 1) {
+      log(job, `Kết nối SSH tạm gián đoạn (${stderr.trim() || `exit ${result.code}`}), đang thử lại…`, 'stderr');
+    }
+    await cancellableSleep(job, Math.min(15_000, 3000 * attempt));
+  }
+  return { code: 130, signal: 'SIGTERM', stderr: 'Cancelled' };
+}
+
+async function execRemoteJob(job, command, tag = 'main') {
+  const decoder = new StringDecoder('utf8');
+  let byteOffset = 0;
   const stdoutReader = createLineReader((line) => {
     const progress = parseAigcProgressLine(line);
     if (progress) {
@@ -219,17 +308,99 @@ async function execRemoteJob(job, command) {
     }
     log(job, line, 'stdout');
   });
-  const stderrReader = createLineReader((line) => log(job, line, 'stderr'));
-  const result = await execRemote(
-    job.ssh,
-    command,
-    (chunk) => stdoutReader.push(chunk),
-    (chunk) => stderrReader.push(chunk),
-    job,
-  );
-  stdoutReader.flush();
-  stderrReader.flush();
-  return result;
+
+  const detached = buildDetachedLaunchCommand({ remoteJobDir: job.remoteJobDir, tag, command });
+  const launch = await execRemoteWithRetry(job, detached.launchCommand);
+  if (job.cancelled) return { code: 130, signal: 'SIGTERM' };
+  if (launch.code !== 0) {
+    throw new Error(`Không khởi chạy được tiến trình ngầm trên GPU: ${launch.stderr.trim() || `exit ${launch.code}`}`);
+  }
+  job.remoteRunners.set(tag, detached);
+
+  let consecutiveDisconnects = 0;
+  let reconnecting = false;
+  while (!job.cancelled) {
+    const followCommand = buildDetachedFollowCommand({
+      logFile: detached.logFile,
+      pidFile: detached.pidFile,
+      exitFile: detached.exitFile,
+      byteOffset,
+    });
+    const sessionStartedAt = Date.now();
+    const offsetAtStart = byteOffset;
+    let stderr = '';
+    const follow = await execRemote(
+      job.ssh,
+      followCommand,
+      (chunk) => {
+        if (reconnecting) {
+          reconnecting = false;
+          consecutiveDisconnects = 0;
+          log(job, 'Đã kết nối lại SSH với GPU, tiếp tục theo dõi log');
+        }
+        byteOffset += chunk.length;
+        stdoutReader.push(decoder.write(chunk));
+      },
+      (chunk) => { stderr += chunk; },
+      job,
+      true,
+    );
+    if (job.cancelled) {
+      stdoutReader.flush();
+      return { code: 130, signal: 'SIGTERM' };
+    }
+    if (follow.code === 0) {
+      if (reconnecting) log(job, 'Đã kết nối lại SSH với GPU (tiến trình đã chạy xong)');
+      const tailRes = await execRemoteWithRetry(
+        job,
+        buildDetachedTailCommand({ logFile: detached.logFile, byteOffset }),
+        (chunk) => {
+          byteOffset += chunk.length;
+          stdoutReader.push(decoder.write(chunk));
+        },
+        true,
+      );
+      if (job.cancelled) return { code: 130, signal: 'SIGTERM' };
+      if (tailRes.code !== 0) {
+        throw new Error(`Không đọc được phần log cuối từ GPU: ${tailRes.stderr.trim() || `exit ${tailRes.code}`}`);
+      }
+      const trailing = decoder.end();
+      if (trailing) stdoutReader.push(trailing);
+      stdoutReader.flush();
+
+      let exitText = '';
+      const exitRes = await execRemoteWithRetry(
+        job,
+        `cat ${shellQuote(detached.exitFile)}`,
+        (chunk) => { exitText += chunk; },
+      );
+      if (job.cancelled) return { code: 130, signal: 'SIGTERM' };
+      if (exitRes.code !== 0) {
+        throw new Error(`Không đọc được exit code từ GPU: ${exitRes.stderr.trim() || `exit ${exitRes.code}`}`);
+      }
+      const parsedCode = Number.parseInt(exitText.trim(), 10);
+      return { code: Number.isInteger(parsedCode) ? parsedCode : 1, signal: null };
+    }
+    if (follow.code === 2) {
+      throw new Error('Không tìm thấy log/tiến trình trên GPU (instance có thể đã bị restart hoặc xoá workspace)');
+    }
+
+    const madeProgress = byteOffset > offsetAtStart || (Date.now() - sessionStartedAt) >= 5000;
+    consecutiveDisconnects = madeProgress ? 1 : consecutiveDisconnects + 1;
+    if (consecutiveDisconnects === 1 || !reconnecting) {
+      reconnecting = true;
+      log(
+        job,
+        `Mất kết nối SSH (${stderr.trim() || `exit ${follow.code}`}) — job vẫn đang chạy ngầm trên GPU, tự kết nối lại…`,
+        'stderr',
+      );
+    }
+    if (consecutiveDisconnects >= MAX_SSH_RECONNECT_ATTEMPTS) {
+      throw new Error(`Mất kết nối SSH quá lâu (${consecutiveDisconnects} lần thử lại không thành công)`);
+    }
+    await cancellableSleep(job, Math.min(15_000, 3000 * consecutiveDisconnects));
+  }
+  return { code: 130, signal: 'SIGTERM' };
 }
 
 async function uploadFile(config, localPath, remotePath) {
@@ -256,17 +427,46 @@ async function listLocalOutputs(localDir, relative = '') {
   return outputs;
 }
 
-async function downloadDirectory(config, remoteDir, localDir) {
+async function renameDownloadedVideoOutputs(localDir, outputs, timestamp) {
+  const renames = planVideoOutputRenames(outputs, timestamp);
+  if (!renames.length) return outputs;
+  for (const { from, to } of renames) {
+    const fromPath = path.join(localDir, ...from.split('/'));
+    const toPath = path.join(localDir, ...to.split('/'));
+    await fsp.rename(fromPath, toPath);
+  }
+  return listLocalOutputs(localDir);
+}
+
+async function downloadDirectory(config, remoteDir, localDir, job = null) {
   await fsp.mkdir(localDir, { recursive: true });
   let stderr = '';
   const target = `${config.username}@${config.host}:${remoteDir}/.`;
   const startedAt = Date.now();
-  const result = await runProcess('scp', ['-r', ...scpArgs(config), target, localDir], () => { }, (chunk) => { stderr += chunk; });
-  if (result.code !== 0) throw new Error(`SCP download thất bại: ${stderr.trim() || `exit ${result.code}`}`);
-  const outputs = await listLocalOutputs(localDir);
+  const result = await runProcess('scp', ['-r', ...scpArgs(config), target, localDir], () => { }, (chunk) => { stderr += chunk; }, job);
+  if (result.code !== 0) {
+    const error = new Error(`SCP download thất bại: ${stderr.trim() || `exit ${result.code}`}`);
+    error.transient = isTransientSshFailure(result.code, stderr);
+    throw error;
+  }
+  const initialOutputs = await listLocalOutputs(localDir);
+  const outputs = await renameDownloadedVideoOutputs(localDir, initialOutputs, formatLocalDateTime24h());
   const bytes = outputs.reduce((total, file) => total + file.size, 0);
   const seconds = Math.max((Date.now() - startedAt) / 1000, 0.001);
   return { outputs, bytes, seconds };
+}
+
+async function downloadDirectoryWithRetry(job, remoteDir, localDir) {
+  for (let attempt = 0; !job.cancelled; attempt += 1) {
+    try {
+      return await downloadDirectory(job.ssh, remoteDir, localDir, job);
+    } catch (error) {
+      if (job.cancelled || !error.transient || attempt >= MAX_SCP_RETRY_ATTEMPTS) throw error;
+      log(job, `Tải output qua SCP bị gián đoạn (${error.message}), thử lại…`, 'stderr');
+      await cancellableSleep(job, Math.min(15_000, 3000 * (attempt + 1)));
+    }
+  }
+  throw new Error('Job đã bị huỷ theo yêu cầu');
 }
 
 function resolveSshCommandText(body, savedConfig) {
@@ -293,8 +493,10 @@ function sshConfigFromBody(body, savedConfig = null) {
   return sshConfigFromCommandText(resolveSshCommandText(body, savedConfig));
 }
 
-function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, prompt, files, imageTempNames, audioTempNames = new Set() }) {
-  const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set() }) {
+  const id = createUniqueTimestampId(
+    (candidate) => jobs.has(candidate) || fs.existsSync(path.join(outputRoot, candidate)),
+  );
   const job = {
     id,
     status: 'queued',
@@ -307,10 +509,13 @@ function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, 
     cleanAigc: Boolean(cleanAigc),
     commandTemplate,
     prompt: prompt || '',
+    prop: prop || '',
     files,
     imageTempNames,
     audioTempNames,
     activeChild: null,
+    wakeCancel: null,
+    remoteRunners: new Map(),
     cancelled: false,
     logs: [],
     listeners: new Set(),
@@ -430,6 +635,13 @@ app.post('/api/v1/video/generations', async (req, res) => {
     const ratio = req.body?.ratio ?? '';
     const refSize = req.body?.refSize ?? 'max';
     const guideFirst = req.body?.guideFirst === true || req.body?.guideFirst === 'true';
+    const rawVideos = Array.isArray(req.body?.videos) ? req.body.videos : [];
+    if (rawVideos.length && task !== 'ref2va') {
+      throw new Error('Chỉ model Ref2VA mới hỗ trợ video tham chiếu (<Video 1..3>)');
+    }
+    if (rawVideos.length > 3) {
+      throw new Error('MiniMax H3 Ref2VA chỉ nhận tối đa 3 video tham chiếu (<Video 1..3>)');
+    }
     const rawAudios = Array.isArray(req.body?.audios) ? req.body.audios : [];
     if (rawAudios.length && task !== 'ref2va') {
       throw new Error('Chỉ model Ref2VA mới hỗ trợ audio tham chiếu khoá giọng (<Audio 1..3>)');
@@ -445,6 +657,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       ratio,
       refSize,
       guideFirst,
+      hasVideos: rawVideos.length > 0,
       hasAudios: rawAudios.length > 0,
     });
 
@@ -474,8 +687,8 @@ app.post('/api/v1/video/generations', async (req, res) => {
         }
       }
     }
-    if (!frameInputs.length && !prompt) {
-      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh (T2VA)');
+    if (!frameInputs.length && !rawVideos.length && !rawAudios.length && !prompt) {
+      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh/video/audio tham chiếu (T2VA)');
     }
     const imageTempNames = new Set();
     const audioTempNames = new Set();
@@ -483,6 +696,10 @@ app.post('/api/v1/video/generations', async (req, res) => {
       const materialized = await materializeApiImage(item, fallbackName);
       uploaded.push(materialized);
       imageTempNames.add(materialized.filename);
+    }
+    for (const [idx, item] of rawVideos.entries()) {
+      const materialized = await materializeApiImage(item, `ref_video_${idx}.mp4`);
+      uploaded.push(materialized);
     }
     for (const [idx, item] of rawAudios.entries()) {
       const materialized = await materializeApiImage(item, `voice_${idx}.wav`);
@@ -516,8 +733,8 @@ app.post('/api/v1/video/generations', async (req, res) => {
   }
 });
 
-app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: 'videos', maxCount: 10 }]), async (req, res) => {
-  const uploaded = [...(req.files?.images || []), ...(req.files?.videos || [])];
+app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: 'videos', maxCount: 10 }, { name: 'audios', maxCount: 3 }]), async (req, res) => {
+  const uploaded = [...(req.files?.images || []), ...(req.files?.videos || []), ...(req.files?.audios || [])];
   try {
     const savedConfig = await loadRunnerConfig();
     const sshCommand = resolveSshCommandText(req.body, savedConfig);
@@ -531,6 +748,9 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       ...scail2RunPresets,
       ...minimaxH3InstallPresets,
       ...minimaxH3RunPresets,
+      ...minimaxH3SwapPresets,
+      ...seedvr2Presets,
+      ...flashvsrPresets,
     ].includes(requestedPreset)
       ? requestedPreset
       : 'custom';
@@ -546,14 +766,47 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     const installOnly = [...scail2InstallPresets, ...minimaxH3InstallPresets].includes(preset);
     const isMiniMaxRun = minimaxH3RunPresets.includes(preset);
     const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(preset);
+    const isMiniMaxSwap = minimaxH3SwapPresets.includes(preset);
+    const isSeedvr2 = seedvr2Presets.includes(preset);
+    const isFlashvsr = flashvsrPresets.includes(preset);
     if (!uploaded.length && !installOnly && !isMiniMaxRun) throw new Error('Cần chọn ít nhất một ảnh hoặc video reference');
     if (uploaded.length && (preset === 'scail2_full_install' || minimaxH3InstallPresets.includes(preset))) {
       throw new Error('Preset chỉ cài đặt không nhận ảnh hoặc video');
     }
     if (preset === 'rvm' && !(req.files?.videos || []).length) throw new Error('Preset RVM cần ít nhất một video reference');
-    if (scail2RunPresets.includes(preset) && (req.files?.images || []).length !== 1) throw new Error('Run SCAIL2 cần đúng 1 ảnh reference');
+    if (isSeedvr2 && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10)) {
+      throw new Error('SeedVR2 Upscale cần từ 1 đến 10 video');
+    }
+    if (isFlashvsr && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10)) {
+      throw new Error('FlashVSR Upscale cần từ 1 đến 10 video');
+    }
+    if (preset === 'scail2_run_v53') {
+      const imageCount = (req.files?.images || []).length;
+      if (imageCount < 1 || imageCount > 2) {
+        throw new Error('SCAIL2 v5.3 cần 1 hoặc 2 ảnh reference (1: Toàn thân, 2: Cận cảnh mặt)');
+      }
+    } else if (scail2RunPresets.includes(preset) && (req.files?.images || []).length !== 1) {
+      throw new Error('Run SCAIL2 cần đúng 1 ảnh reference');
+    }
     if (scail2RunPresets.includes(preset) && (req.files?.videos || []).length !== 1) throw new Error('Run SCAIL2 cần đúng 1 video driving');
-    if (isMiniMaxRun && (req.files?.videos || []).length) throw new Error('MiniMax H3 chỉ nhận ảnh tham chiếu, không nhận video');
+    if (isMiniMaxSwap && ((req.files?.images || []).length < 1 || (req.files?.images || []).length > 9)) {
+      throw new Error('MiniMax H3 Character Swap cần từ 1 đến 9 ảnh nhân vật (<Picture 1>..9)');
+    }
+    if (isMiniMaxSwap && (req.files?.videos || []).length !== 1) {
+      throw new Error('MiniMax H3 Character Swap cần đúng 1 video reference');
+    }
+    if (!isMiniMaxRef2va && preset !== 'custom' && (req.files?.audios || []).length) {
+      throw new Error('Audio reference chỉ hỗ trợ cho MiniMax H3 Ref2VA hoặc Custom command');
+    }
+    if (isMiniMaxRun && !isMiniMaxRef2va && (req.files?.videos || []).length) {
+      throw new Error('MiniMax H3 FL2VA chỉ nhận ảnh tham chiếu, không nhận video');
+    }
+    if (isMiniMaxRef2va && (req.files?.videos || []).length > 3) {
+      throw new Error('MiniMax H3 Ref2VA chỉ nhận tối đa 3 video tham chiếu (<Video 1>..3)');
+    }
+    if (isMiniMaxRef2va && (req.files?.audios || []).length > 3) {
+      throw new Error('MiniMax H3 Ref2VA chỉ nhận tối đa 3 audio tham chiếu (<Audio 1>..3)');
+    }
     const maxH3Images = isMiniMaxRef2va ? 9 : 2;
     if (isMiniMaxRun && (req.files?.images || []).length > maxH3Images) {
       throw new Error(
@@ -562,8 +815,8 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
           : 'MiniMax H3 FL2VA chỉ nhận tối đa 2 ảnh (First Frame và Last Frame)',
       );
     }
-    if (isMiniMaxRun && !(req.files?.images || []).length && !(req.body.prompt || '').trim()) {
-      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh (T2VA)');
+    if (isMiniMaxRun && !uploaded.length && !(req.body.prompt || '').trim()) {
+      throw new Error('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh/video/audio tham chiếu (T2VA)');
     }
 
     await saveRunnerConfig({ sshCommand, remoteBase });
@@ -574,8 +827,10 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       cleanAigc: !standaloneCleaner && req.body.cleanAigc === 'true',
       commandTemplate,
       prompt: req.body.prompt || '',
+      prop: req.body.prop || '',
       files: uploaded,
       imageTempNames: new Set((req.files?.images || []).map((file) => file.filename)),
+      audioTempNames: new Set((req.files?.audios || []).map((file) => file.filename)),
     });
     res.status(202).json({ job: publicJob(job) });
   } catch (error) {
@@ -585,14 +840,19 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
 });
 
 async function runJob(job) {
+  retainMacAwake();
   const startedAt = performance.now();
   const aigcProfile = aigcProfiles.get(job.preset);
   const standaloneCleaner = Boolean(aigcProfile);
   const isScail2 = [...scail2InstallPresets, ...scail2RunPresets].includes(job.preset);
-  const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets].includes(job.preset);
+  const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets].includes(job.preset);
   try {
     const scail2Full = ['scail2_full', 'scail2_full_install'].includes(job.preset);
-    const lowWorkflowFilename = job.preset === 'scail2_run_20s' ? scail2ExtendedWorkflowFilename : scail2WorkflowFilename;
+    const lowWorkflowFilename = job.preset === 'scail2_run_v53'
+      ? scail2V53WorkflowFilename
+      : job.preset === 'scail2_run_20s'
+        ? scail2ExtendedWorkflowFilename
+        : scail2WorkflowFilename;
     const lowWorkflowPath = path.resolve(rootDir, '..', lowWorkflowFilename);
     setStatus(job, 'connecting');
     log(job, `Native OpenSSH direct ${job.ssh.username}@${job.ssh.host}:${job.ssh.port} · WARP dùng system route`);
@@ -623,7 +883,10 @@ async function runJob(job) {
 
     const inputDir = `${job.remoteJobDir}/input`;
     const outputDir = `${job.remoteJobDir}/output`;
-    const mkdir = await execRemote(job.ssh, `mkdir -p ${shellQuote(inputDir)} ${shellQuote(outputDir)}`);
+    const mkdir = await execRemote(
+      job.ssh,
+      `rm -rf ${shellQuote(inputDir)} ${shellQuote(outputDir)} && mkdir -p ${shellQuote(inputDir)} ${shellQuote(outputDir)}`,
+    );
     if (mkdir.code !== 0) throw new Error('Không tạo được remote job directory');
     const usedNames = new Set();
     const images = [];
@@ -647,7 +910,7 @@ async function runJob(job) {
     } else if (scail2RunPresets.includes(job.preset) && !scail2Full) {
       runner = `${job.remoteJobDir}/scail2_pipeline.py`;
       workflow = `${job.remoteJobDir}/${lowWorkflowFilename}`;
-      log(job, 'Upload pipeline, installer và workflow SCAIL2 v4.6 bằng native SCP');
+      log(job, `Upload pipeline, installer và workflow ${lowWorkflowFilename} bằng native SCP`);
       await uploadFile(job.ssh, scail2PipelinePath, runner);
       await uploadFile(job.ssh, scail2InstallerPath, `${job.remoteJobDir}/scail2_installer.py`);
       await uploadFile(job.ssh, lowWorkflowPath, workflow);
@@ -667,6 +930,24 @@ async function runJob(job) {
       runner = `${job.remoteJobDir}/minimax_h3_pipeline.py`;
       log(job, 'Upload pipeline và installer MiniMax H3 FL2VA bằng native SCP');
       await uploadFile(job.ssh, minimaxH3PipelinePath, runner);
+      await uploadFile(job.ssh, minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
+    } else if (minimaxH3SwapPresets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/minimax_h3_character_swap_pipeline.py`;
+      log(job, 'Upload pipeline và installer MiniMax H3 Character Swap bằng native SCP');
+      await uploadFile(job.ssh, minimaxH3CharacterSwapPipelinePath, runner);
+      await uploadFile(job.ssh, minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
+      await uploadFile(job.ssh, minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
+    } else if (seedvr2Presets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/seedvr2_upscale_pipeline.py`;
+      log(job, 'Upload pipeline và installer SeedVR2 (native ComfyUI) bằng native SCP');
+      await uploadFile(job.ssh, seedvr2UpscalePipelinePath, runner);
+      await uploadFile(job.ssh, minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
+      await uploadFile(job.ssh, minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
+    } else if (flashvsrPresets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/flashvsr_upscale_pipeline.py`;
+      log(job, 'Upload pipeline và installer FlashVSR v1.1 (Tiny Long) bằng native SCP');
+      await uploadFile(job.ssh, flashvsrUpscalePipelinePath, runner);
+      await uploadFile(job.ssh, minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
       await uploadFile(job.ssh, minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
     }
 
@@ -694,12 +975,12 @@ async function runJob(job) {
     }
     const command = standaloneCleaner
       ? `${cleanerCommand} --profile ${shellQuote(aigcProfile)} --inputs ${videos.map(shellQuote).join(' ')}`
-      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, videos, audios, prompt: job.prompt, runner, workflow });
+      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, videos, audios, prompt: job.prompt, prop: job.prop, runner, workflow });
     const remoteStartedAt = performance.now();
     setStatus(job, standaloneCleaner ? 'cleaning' : 'running');
-    log(job, `${standaloneCleaner ? 'Xoá watermark AIGC' : 'Chạy model'} trong ${job.remoteJobDir}`);
-    const wrapped = `cd ${shellQuote(job.remoteJobDir)} && bash -lc ${shellQuote(command)}`;
-    const result = await execRemoteJob(job, wrapped);
+    log(job, `${standaloneCleaner ? 'Xoá watermark AIGC' : 'Chạy model (detached trên GPU)'} trong ${job.remoteJobDir}`);
+    const result = await execRemoteJob(job, command, 'main');
+    if (job.cancelled) return;
     if (result.code !== 0) {
       const task = standaloneCleaner ? 'Xoá watermark AIGC' : 'Model command';
       throw new Error(`${task} kết thúc với exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}`);
@@ -707,10 +988,8 @@ async function runJob(job) {
     if (job.cleanAigc) {
       setStatus(job, 'cleaning');
       log(job, 'Bắt đầu bước xoá watermark Wan 2.1 (10 steps · audio/grid scrub) cho MP4 trong output');
-      const cleanResult = await execRemoteJob(
-        job,
-        `cd ${shellQuote(job.remoteJobDir)} && bash -lc ${shellQuote(`${cleanerCommand} --profile wan21-synthid`)}`,
-      );
+      const cleanResult = await execRemoteJob(job, `${cleanerCommand} --profile wan21-synthid`, 'aigc');
+      if (job.cancelled) return;
       if (cleanResult.code !== 0) throw new Error(`Bước xoá watermark AIGC thất bại với exit code ${cleanResult.code}`);
     }
     const remoteFinishedAt = performance.now();
@@ -718,7 +997,7 @@ async function runJob(job) {
     setStatus(job, 'downloading');
     const localDir = path.join(outputRoot, job.id);
     log(job, 'Native SCP download toàn bộ output qua direct SSH/WARP');
-    const transfer = await downloadDirectory(job.ssh, outputDir, localDir);
+    const transfer = await downloadDirectoryWithRetry(job, outputDir, localDir);
     job.outputs = transfer.outputs;
     if (isScail2 || isMiniMaxH3) {
       const timings = {
@@ -744,8 +1023,9 @@ async function runJob(job) {
     setStatus(job, 'completed');
     log(job, `Hoàn tất: ${job.outputs.length} file output`);
   } catch (error) {
+    if (job.cancelled) return;
     log(job, error.message, 'stderr');
-    if ([...scail2RunPresets, ...minimaxH3RunPresets].includes(job.preset) && job.ssh) {
+    if ([...scail2RunPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets].includes(job.preset) && job.ssh) {
       try {
         const localDir = path.join(outputRoot, job.id);
         const transfer = await downloadDirectory(job.ssh, `${job.remoteJobDir}/output`, localDir);
@@ -757,12 +1037,18 @@ async function runJob(job) {
     }
     setStatus(job, 'failed', { error: error.message });
   } finally {
+    releaseMacAwake();
     await Promise.all(job.files.map((file) => fsp.rm(file.path, { force: true })));
     job.files = [];
     job.imageTempNames = new Set();
     job.ssh = null;
   }
 }
+
+app.get('/api/jobs', (_req, res) => {
+  const list = [...jobs.values()].reverse().slice(0, 20).map(publicJob);
+  res.json({ jobs: list });
+});
 
 app.get('/api/jobs/:id', (req, res) => {
   const job = jobs.get(req.params.id);
@@ -777,8 +1063,15 @@ app.post('/api/jobs/:id/cancel', (req, res) => {
     return res.json({ ok: true, job: publicJob(job) });
   }
   job.cancelled = true;
+  job.wakeCancel?.();
   if (job.activeChild && job.activeChild.exitCode === null) {
     job.activeChild.kill('SIGTERM');
+  }
+  const sshConfig = job.ssh;
+  const runners = [...job.remoteRunners.values()];
+  if (sshConfig && runners.length) {
+    const stopScript = runners.map((item) => buildDetachedStopCommand({ pidFile: item.pidFile })).join('\n');
+    void execRemote(sshConfig, stopScript).catch(() => { });
   }
   log(job, 'Job đã được huỷ từ API client', 'stderr');
   setStatus(job, 'failed', { error: 'Job đã bị huỷ theo yêu cầu' });

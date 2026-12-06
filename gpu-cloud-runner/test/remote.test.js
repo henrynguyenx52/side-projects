@@ -1,15 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  buildDetachedFollowCommand,
+  buildDetachedLaunchCommand,
+  buildDetachedStopCommand,
+  buildDetachedTailCommand,
   buildMiniMaxH3CommandTemplate,
   createLineReader,
+  createUniqueTimestampId,
   expandCommand,
+  formatLocalDateTime24h,
+  isTransientSshFailure,
   normalizeVideoApiModel,
   parseAigcProgressLine,
   parseDataUrlOrBase64,
   parsePort,
   parseSshCommand,
   pickPrimaryVideoOutput,
+  planVideoOutputRenames,
   safeName,
   shellQuote,
   validateRemoteBase,
@@ -153,4 +165,126 @@ test('parseDataUrlOrBase64 and pickPrimaryVideoOutput handle API payloads', () =
     'MINIMAX_H3_FL2VA_TURBO_00001.mp4',
   );
   assert.equal(pickPrimaryVideoOutput([{ name: 'run-report.json' }]), null);
+});
+
+test('isTransientSshFailure detects SSH 255 and connection reset messages', () => {
+  assert.equal(isTransientSshFailure(255, ''), true);
+  assert.equal(isTransientSshFailure(1, 'Read from remote host: Connection reset by peer'), true);
+  assert.equal(isTransientSshFailure(1, 'client_loop: send disconnect: Broken pipe'), true);
+  assert.equal(isTransientSshFailure(2, 'No such file or directory'), false);
+});
+
+test('detached launch, follow, tail, and stop commands execute cleanly in bash', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'gpu-runner-detached-'));
+  try {
+    const detached = buildDetachedLaunchCommand({
+      remoteJobDir: dir,
+      tag: 'main',
+      command: "printf 'line1\\n'; sleep 0.2; printf 'line2\\n'",
+    });
+    execFileSync('bash', ['-c', detached.launchCommand]);
+    const followOut = execFileSync('bash', ['-c', buildDetachedFollowCommand({
+      logFile: detached.logFile,
+      pidFile: detached.pidFile,
+      exitFile: detached.exitFile,
+      byteOffset: 0,
+    })], { encoding: 'utf8' });
+    const tailOut = execFileSync('bash', ['-c', buildDetachedTailCommand({
+      logFile: detached.logFile,
+      byteOffset: Buffer.byteLength(followOut, 'utf8'),
+    })], { encoding: 'utf8' });
+    assert.equal(`${followOut}${tailOut}`, 'line1\nline2\n');
+    const exitCode = (await fsp.readFile(detached.exitFile, 'utf8')).trim();
+    assert.equal(exitCode, '0');
+
+    // Non-zero exit code is preserved in .exit file.
+    const failing = buildDetachedLaunchCommand({
+      remoteJobDir: dir,
+      tag: 'fail',
+      command: "echo 'oops' >&2; exit 42",
+    });
+    execFileSync('bash', ['-c', failing.launchCommand]);
+    execFileSync('bash', ['-c', buildDetachedFollowCommand({
+      logFile: failing.logFile,
+      pidFile: failing.pidFile,
+      exitFile: failing.exitFile,
+      byteOffset: 0,
+    })]);
+    assert.equal((await fsp.readFile(failing.exitFile, 'utf8')).trim(), '42');
+    assert.match(buildDetachedStopCommand({ pidFile: failing.pidFile }), /kill -TERM/);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('formats local 24h timestamp dd-mm-yyyy-hh-mm and resolves collisions', () => {
+  const morning = new Date(2026, 11, 6, 9, 5);
+  const night = new Date(2026, 11, 6, 23, 45);
+  assert.equal(formatLocalDateTime24h(morning), '06-12-2026-09-05');
+  assert.equal(formatLocalDateTime24h(night), '06-12-2026-23-45');
+
+  const used = new Set(['06-12-2026-23-45', '06-12-2026-23-45-2']);
+  assert.equal(createUniqueTimestampId((id) => used.has(id), night), '06-12-2026-23-45-3');
+  assert.equal(createUniqueTimestampId(() => false, morning), '06-12-2026-09-05');
+});
+
+test('planVideoOutputRenames formats single and multi-video outputs while preserving diagnostics', () => {
+  const singleAndCleaned = planVideoOutputRenames(
+    [
+      { name: 'MINIMAX_H3_REF2VA_TURBO_00001_.mp4' },
+      { name: 'aigc-cleaned/MINIMAX_H3_REF2VA_TURBO_00001_.mp4' },
+      { name: 'run-report.json' },
+      { name: 'comfyui.log' },
+    ],
+    '06-12-2026-10-43',
+  );
+  assert.deepEqual(singleAndCleaned, [
+    { from: 'MINIMAX_H3_REF2VA_TURBO_00001_.mp4', to: '06-12-2026-10-43.mp4' },
+    { from: 'aigc-cleaned/MINIMAX_H3_REF2VA_TURBO_00001_.mp4', to: 'aigc-cleaned/06-12-2026-10-43.mp4' },
+  ]);
+
+  const multiVideo = planVideoOutputRenames(
+    [
+      { name: 'catwalk_green.mp4' },
+      { name: 'catwalk_foreground.mp4' },
+      { name: 'catwalk_alpha.mp4' },
+    ],
+    '06-12-2026-10-43',
+  );
+  assert.deepEqual(multiVideo, [
+    { from: 'catwalk_green.mp4', to: '06-12-2026-10-43-catwalk_green.mp4' },
+    { from: 'catwalk_foreground.mp4', to: '06-12-2026-10-43-catwalk_foreground.mp4' },
+    { from: 'catwalk_alpha.mp4', to: '06-12-2026-10-43-catwalk_alpha.mp4' },
+  ]);
+
+  const withRealism = buildMiniMaxH3CommandTemplate({ task: 'ref2va', realismLora: 0.8 });
+  assert.match(withRealism, /--realism-lora 0\.8 --output-dir/);
+
+  const withRefVideosAndAudios = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    hasVideos: true,
+    hasAudios: true,
+    realismLora: 0.8,
+  });
+  assert.match(withRefVideosAndAudios, /--videos \{videos\}/);
+  assert.match(withRefVideosAndAudios, /--audios \{audios\}/);
+});
+
+test('expandCommand expands {prop} and {videos} for character swap', () => {
+  const expanded = expandCommand(
+    'python {runner} --images {images} --video {videos} --prompt {prompt} --prop {prop} --output-dir {output_dir}',
+    {
+      inputDir: '/tmp/in',
+      outputDir: '/tmp/out',
+      images: ['/tmp/in/1.png', '/tmp/in/face.png'],
+      videos: ['/tmp/in/guide.mp4'],
+      prompt: 'Female in <Picture 1>',
+      prop: 'two stacks of pink-red banknotes',
+      runner: '/tmp/minimax_h3_character_swap_pipeline.py',
+    },
+  );
+  assert.equal(
+    expanded,
+    "python '/tmp/minimax_h3_character_swap_pipeline.py' --images '/tmp/in/1.png' '/tmp/in/face.png' --video '/tmp/in/guide.mp4' --prompt 'Female in <Picture 1>' --prop 'two stacks of pink-red banknotes' --output-dir '/tmp/out'",
+  );
 });

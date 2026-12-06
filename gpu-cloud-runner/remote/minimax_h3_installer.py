@@ -26,6 +26,14 @@ TURBO_LORA_FL2V_NAME = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensor
 TURBO_LORA_FL2V_URL = f"https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/{TURBO_LORA_FL2V_NAME}"
 TURBO_LORA_REF2V_NAME = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
 TURBO_LORA_REF2V_URL = f"{HF_BASE}/loras/{TURBO_LORA_REF2V_NAME}"
+REALISM_LORA_NAME = "h3-realism-people-t2v-i2v-r2v.safetensors"
+REALISM_LORA_URL = f"https://huggingface.co/fal/MiniMax-H3-Realism-People-LoRA/resolve/main/{REALISM_LORA_NAME}"
+DMD_TURBO_LORA_REF2V_NAME = "minimax_h3_dmd_ref2va_8step_turbo_pruned.safetensors"
+DMD_TURBO_LORA_REF2V_URL = f"https://huggingface.co/drbaph/MiniMax-H3-Turbo-Lora-ComfyUI/resolve/main/experimental/{DMD_TURBO_LORA_REF2V_NAME}"
+CHARACTER_SWAP_LORA_NAME = "minimax_h3_character_swap_v1.1_ref2va_fro.safetensors"
+CHARACTER_SWAP_LORA_URL = f"https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/resolve/main/loras/{CHARACTER_SWAP_LORA_NAME}"
+VIDEO_VAE_FP16_NAME = "minimax_h3_video_vae_fp16.safetensors"
+VIDEO_VAE_FP16_URL = f"{HF_BASE}/vae/{VIDEO_VAE_FP16_NAME}"
 # Backward-compatible alias for existing callers/tests.
 TURBO_LORA_NAME = TURBO_LORA_FL2V_NAME
 TURBO_LORA_URL = TURBO_LORA_FL2V_URL
@@ -56,6 +64,7 @@ ARIA2_CONNECTIONS = 16
 ARIA2_MIN_SPLIT = "4M"
 OUTPUT_RESERVE_BYTES = 2 * 2**30
 PENDING_REQUIREMENTS = ".minimax-h3-requirements-pending"
+DEFAULT_MODEL_CACHE_DIR = "/mnt/minimax-h3"
 
 PYTHON_CANDIDATES = (
     "/venv/main/bin/python",
@@ -237,16 +246,23 @@ def resolve_precision(requested, cuda_version=None):
     return "int8" if parse_cuda_tuple(cuda_version) >= (13, 0) else "fp8"
 
 
-def build_model_specs(precision="int8", include_turbo=True, task="fl2va"):
+def build_model_specs(
+    precision="int8",
+    include_turbo=True,
+    task="fl2va",
+    include_realism=False,
+    include_character_swap=False,
+):
     if precision not in PRECISION_PROFILES:
         raise ValueError(f"Precision không hợp lệ: {precision}")
     if task not in VALID_TASKS:
         raise ValueError(f"Task không hợp lệ: {task}")
     profile = PRECISION_PROFILES[precision]
     selected_tasks = ("fl2va", "ref2va") if task == "all" else (task,)
+    video_vae_name = VIDEO_VAE_FP16_NAME if (include_character_swap and not include_turbo) else profile["video_vae"]
     specs = {
         TEXT_ENCODER_NAME: ("text_encoders", f"{HF_BASE}/text_encoders/{TEXT_ENCODER_NAME}"),
-        profile["video_vae"]: ("vae", f"{HF_BASE}/vae/{profile['video_vae']}"),
+        video_vae_name: ("vae", f"{HF_BASE}/vae/{video_vae_name}"),
         AUDIO_VAE_NAME: ("vae", f"{HF_BASE}/vae/{AUDIO_VAE_NAME}"),
     }
     for item in selected_tasks:
@@ -257,6 +273,12 @@ def build_model_specs(precision="int8", include_turbo=True, task="fl2va"):
                 specs[TURBO_LORA_FL2V_NAME] = ("loras", TURBO_LORA_FL2V_URL)
             else:
                 specs[TURBO_LORA_REF2V_NAME] = ("loras", TURBO_LORA_REF2V_URL)
+    if include_realism:
+        specs[REALISM_LORA_NAME] = ("loras", REALISM_LORA_URL)
+    if include_character_swap:
+        specs[VIDEO_VAE_FP16_NAME] = ("vae", VIDEO_VAE_FP16_URL)
+        specs[DMD_TURBO_LORA_REF2V_NAME] = ("loras", DMD_TURBO_LORA_REF2V_URL)
+        specs[CHARACTER_SWAP_LORA_NAME] = ("loras", CHARACTER_SWAP_LORA_URL)
     return specs
 
 
@@ -500,6 +522,59 @@ def model_cached(destination):
     )
 
 
+def resolve_model_cache_dir(cache_dir=None):
+    """Return an existing directory for persistent model caching, or None."""
+    raw = cache_dir if cache_dir is not None else (os.environ.get("MINIMAX_H3_MODEL_CACHE") or DEFAULT_MODEL_CACHE_DIR)
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_dir() else None
+
+
+def _find_cached_model_in_cache(cache_dir, directory, name):
+    candidates = (
+        cache_dir / directory / name,
+        cache_dir / "models" / directory / name,
+        cache_dir / "ComfyUI" / "models" / directory / name,
+        cache_dir / name,
+    )
+    for candidate in candidates:
+        if model_cached(candidate):
+            return candidate
+    return None
+
+
+def _link_model(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink():
+        try:
+            if destination.resolve(strict=False) == source.resolve(strict=False):
+                return
+        except OSError:
+            pass
+        destination.unlink()
+    elif destination.exists():
+        return
+    destination.symlink_to(source)
+
+
+def resolve_model_locations(comfyui, directory, name, cache_dir=None):
+    """Resolve (download_target, comfy_destination, already_cached) for a model file."""
+    comfy_dest = comfyui / "models" / directory / name
+    if model_cached(comfy_dest):
+        if comfy_dest.is_symlink():
+            return comfy_dest.resolve(), comfy_dest, True
+        return comfy_dest, comfy_dest, True
+    if cache_dir is not None and cache_dir.is_dir():
+        existing = _find_cached_model_in_cache(cache_dir, directory, name)
+        if existing is not None:
+            _link_model(existing, comfy_dest)
+            return existing, comfy_dest, True
+        if os.access(cache_dir, os.W_OK):
+            return cache_dir / directory / name, comfy_dest, False
+    return comfy_dest, comfy_dest, False
+
+
 def model_remote_size(url):
     result = subprocess.run(
         ["curl", "-fsSIL", "--connect-timeout", "5", "--max-time", "15", url],
@@ -521,8 +596,9 @@ def model_remote_size(url):
     raise ValueError("Nguồn tải không trả dung lượng model")
 
 
-def check_model_disk_space(comfyui, models, output_dir):
+def check_model_disk_space(comfyui, models, output_dir, cache_dir=None):
     required = {}
+    active_cache = resolve_model_cache_dir(cache_dir)
 
     def add(directory, size):
         directory.mkdir(parents=True, exist_ok=True)
@@ -534,11 +610,11 @@ def check_model_disk_space(comfyui, models, output_dir):
     if output_dir.stat().st_dev != (comfyui / "output").stat().st_dev:
         add(output_dir, OUTPUT_RESERVE_BYTES)
 
-    missing = [
-        (comfyui / "models" / directory / name, url)
-        for name, (directory, url) in models.items()
-        if not model_cached(comfyui / "models" / directory / name)
-    ]
+    missing = []
+    for name, (directory, url) in models.items():
+        target, _comfy_dest, cached = resolve_model_locations(comfyui, directory, name, cache_dir=active_cache)
+        if not cached:
+            missing.append((target, url))
 
     def bytes_remaining(item):
         destination, url = item
@@ -696,12 +772,11 @@ def _file_allocated_bytes(path):
     return stat.st_size
 
 
-def _measure_pending_download_bytes(comfyui, pending_names, models):
+def _measure_pending_download_bytes(targets):
     total = 0
-    for name in pending_names:
-        directory, _url = models[name]
-        parent = comfyui / "models" / directory
-        destination = parent / name
+    for destination in targets:
+        parent = destination.parent
+        name = destination.name
         if destination.is_file():
             total += destination.stat().st_size
             continue
@@ -716,22 +791,26 @@ def _measure_pending_download_bytes(comfyui, pending_names, models):
     return total
 
 
-def download_models(comfyui, models, expected_bytes=0):
+def download_models(comfyui, models, expected_bytes=0, cache_dir=None):
     total = len(models)
     completed = 0
-    pending_names = [
-        name for name, (directory, _url) in models.items()
-        if not model_cached(comfyui / "models" / directory / name)
+    active_cache = resolve_model_cache_dir(cache_dir)
+    resolved = {
+        name: resolve_model_locations(comfyui, directory, name, cache_dir=active_cache)
+        for name, (directory, _url) in models.items()
+    }
+    pending_targets = [
+        target for target, _comfy_dest, cached in resolved.values() if not cached
     ]
     stop_monitor = threading.Event()
 
     def monitor_progress():
         started = time.monotonic()
-        last_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+        last_bytes = _measure_pending_download_bytes(pending_targets)
         last_time = started
         while not stop_monitor.wait(5.0):
             now_time = time.monotonic()
-            now_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+            now_bytes = _measure_pending_download_bytes(pending_targets)
             dt = max(0.1, now_time - last_time)
             elapsed = max(0.1, now_time - started)
             inst_mb_s = max(0.0, (now_bytes - last_bytes) / dt / (1024 * 1024))
@@ -762,15 +841,22 @@ def download_models(comfyui, models, expected_bytes=0):
     def install_model(item):
         nonlocal completed
         name, (directory, url) = item
-        destination = comfyui / "models" / directory / name
-        state = download(url, destination)
+        target, comfy_dest, cached = resolved[name]
+        if cached and target != comfy_dest:
+            print(f"Đã có trên volume, dùng luôn: {target} ({target.stat().st_size / 2**30:.2f} GiB)", flush=True)
+            state = "volume_cached"
+        else:
+            state = download(url, target)
+            if target != comfy_dest:
+                _link_model(target, comfy_dest)
         completed += 1
         emit_progress(22 + round(completed / max(total, 1) * 20), f"Model {completed}/{total}: {name}")
         return {
             "name": name,
             "directory": directory,
-            "path": str(destination),
-            "bytes": destination.stat().st_size,
+            "path": str(comfy_dest),
+            "cache_path": str(target) if target != comfy_dest else None,
+            "bytes": target.stat().st_size,
             "state": state,
             "url": url,
         }
@@ -784,13 +870,19 @@ def download_models(comfyui, models, expected_bytes=0):
         downloader = f"aria2c x{ARIA2_CONNECTIONS}"
     else:
         downloader = "curl"
-    print(f"Tải song song {total} model MiniMax H3 ({workers} file đồng thời · {downloader})", flush=True)
-    monitor_thread = threading.Thread(target=monitor_progress, daemon=True) if pending_names else None
+    if active_cache is not None:
+        print(f"Cache model volume: {active_cache} (còn thiếu {len(pending_targets)}/{total} model)", flush=True)
+    if pending_targets:
+        print(f"Tải song song {len(pending_targets)} model MiniMax H3 ({workers} luồng · {downloader})", flush=True)
+    monitor_thread = threading.Thread(target=monitor_progress, daemon=True) if pending_targets else None
     if monitor_thread is not None:
         monitor_thread.start()
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(install_model, ordered))
+            results = list(pool.map(install_model, ordered))
+        if active_cache is not None and any(item["state"] == "downloaded" for item in results) and shutil.which("sync"):
+            subprocess.run(["sync", str(active_cache)], check=False)
+        return results
     finally:
         stop_monitor.set()
         if monitor_thread is not None:
@@ -833,7 +925,17 @@ def _finish_python_and_sage(comfyui, timings):
         return install_sageattention(sys.executable)
 
 
-def install_all(comfyui, output_dir, *, precision="auto", include_turbo=True, task="fl2va", timings=None):
+def install_all(
+    comfyui,
+    output_dir,
+    *,
+    precision="auto",
+    include_turbo=True,
+    include_realism=False,
+    include_character_swap=False,
+    task="fl2va",
+    timings=None,
+):
     if timings is None:
         timings = {}
     reexec_with_torch_python_if_available()
@@ -843,7 +945,13 @@ def install_all(comfyui, output_dir, *, precision="auto", include_turbo=True, ta
         _prepare_runtime_and_repo(comfyui, timings)
         cuda_info = detect_cuda_environment(sys.executable)
         resolved_precision = resolve_precision(precision, cuda_info.get("cuda"))
-        models = build_model_specs(resolved_precision, include_turbo=include_turbo, task=task)
+        models = build_model_specs(
+            resolved_precision,
+            include_turbo=include_turbo,
+            task=task,
+            include_realism=include_realism,
+            include_character_swap=include_character_swap,
+        )
         print(
             f"GPU: {cuda_info.get('gpu_name')} ({cuda_info.get('vram_gib')} GiB VRAM) · "
             f"CUDA {cuda_info.get('cuda')} · Task: {task} · Precision: {resolved_precision} · "
@@ -882,6 +990,8 @@ def parse_args():
     parser.add_argument("--task", choices=list(VALID_TASKS), default="fl2va")
     parser.add_argument("--precision", choices=["auto", "int8", "fp8"], default="auto")
     parser.add_argument("--no-turbo", action="store_true")
+    parser.add_argument("--realism", action="store_true")
+    parser.add_argument("--character-swap", action="store_true")
     return parser.parse_args()
 
 
@@ -897,6 +1007,8 @@ def main():
         output_dir,
         precision=args.precision,
         include_turbo=not args.no_turbo,
+        include_realism=args.realism,
+        include_character_swap=args.character_swap,
         task=args.task,
         timings=timings,
     )

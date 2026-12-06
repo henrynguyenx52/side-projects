@@ -22,6 +22,7 @@ def load_module(name, filename):
 
 INSTALLER = load_module("minimax_h3_installer", "minimax_h3_installer.py")
 PIPELINE = load_module("minimax_h3_pipeline", "minimax_h3_pipeline.py")
+SWAP = load_module("minimax_h3_character_swap_pipeline", "minimax_h3_character_swap_pipeline.py")
 
 
 class MiniMaxH3InstallerTest(unittest.TestCase):
@@ -232,6 +233,56 @@ class MiniMaxH3InstallerTest(unittest.TestCase):
         ):
             self.assertFalse(INSTALLER.ensure_environment(Path(directory) / "ComfyUI"))
 
+    def test_volume_cache_uses_existing_models_and_downloads_missing_into_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            cache = root / "volume"
+            output = root / "output"
+            (cache / "diffusion_models").mkdir(parents=True)
+            (cache / "models" / "vae").mkdir(parents=True)
+            output.mkdir()
+            (cache / "diffusion_models" / "dit.safetensors").write_bytes(b"1" * (2 * 2**20))
+            (cache / "models" / "vae" / "vae.safetensors").write_bytes(b"1" * (2 * 2**20))
+            (cache / "te.safetensors").write_bytes(b"1" * (2 * 2**20))
+
+            models = {
+                "dit.safetensors": ("diffusion_models", "https://example.invalid/dit"),
+                "vae.safetensors": ("vae", "https://example.invalid/vae"),
+                "te.safetensors": ("text_encoders", "https://example.invalid/te"),
+                "lora.safetensors": ("loras", "https://example.invalid/lora"),
+            }
+
+            with patch.object(INSTALLER, "model_remote_size", return_value=4 * 2**20) as size_fn, patch.object(
+                INSTALLER.shutil, "disk_usage"
+            ) as disk:
+                disk.return_value.free = INSTALLER.OUTPUT_RESERVE_BYTES + 10 * 2**20
+                missing = INSTALLER.check_model_disk_space(comfy, models, output, cache_dir=cache)
+            self.assertEqual(missing, 4 * 2**20)
+            size_fn.assert_called_once_with("https://example.invalid/lora")
+
+            downloaded_targets = []
+
+            def fake_download(_url, destination):
+                downloaded_targets.append(destination)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"2" * (2 * 2**20))
+                return "downloaded"
+
+            with patch.object(INSTALLER, "download", side_effect=fake_download):
+                results = INSTALLER.download_models(comfy, models, cache_dir=cache)
+
+            self.assertEqual(downloaded_targets, [cache / "loras" / "lora.safetensors"])
+            by_name = {item["name"]: item for item in results}
+            self.assertEqual(by_name["dit.safetensors"]["state"], "volume_cached")
+            self.assertEqual(by_name["vae.safetensors"]["state"], "volume_cached")
+            self.assertEqual(by_name["te.safetensors"]["state"], "volume_cached")
+            self.assertEqual(by_name["lora.safetensors"]["state"], "downloaded")
+            for name, (subdir, _url) in models.items():
+                link = comfy / "models" / subdir / name
+                self.assertTrue(link.is_symlink())
+                self.assertTrue(link.is_file())
+
 
 class MiniMaxH3PipelineTest(unittest.TestCase):
     def test_adapt_canvas_and_duration_grid(self):
@@ -392,6 +443,199 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertEqual(pid, "p-fallback")
         q_fn.assert_called_once()
         wait_fn.assert_called_once()
+
+    def test_realism_lora_specs_chaining_and_trigger(self):
+        models = INSTALLER.build_model_specs("int8", include_turbo=True, task="ref2va", include_realism=True)
+        self.assertIn(INSTALLER.REALISM_LORA_NAME, models)
+        self.assertEqual(models[INSTALLER.REALISM_LORA_NAME], ("loras", INSTALLER.REALISM_LORA_URL))
+
+        self.assertEqual(PIPELINE.apply_realism_prompt_trigger("walk down runway", 0.8), "r34l1sm, walk down runway")
+        self.assertEqual(PIPELINE.apply_realism_prompt_trigger("r34l1sm, walk down runway", 0.8), "r34l1sm, walk down runway")
+        self.assertEqual(PIPELINE.apply_realism_prompt_trigger("walk down runway", 0.0), "walk down runway")
+
+        chained = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="walk down runway",
+            width=768,
+            height=1344,
+            length=124,
+            steps=4,
+            seed=11,
+            output_prefix="out/r2v_real",
+            task="ref2va",
+            turbo=True,
+            realism_strength=0.8,
+            ref_image_names=["char.png"],
+        )
+        self.assertEqual(chained["5"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(chained["19"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(chained["19"]["inputs"]["model"], ["5", 0])
+        self.assertEqual(chained["19"]["inputs"]["lora_name"], INSTALLER.REALISM_LORA_NAME)
+        self.assertEqual(chained["19"]["inputs"]["strength_model"], 0.8)
+        self.assertEqual(chained["10"]["inputs"]["model"], ["19", 0])
+        self.assertEqual(chained["12"]["inputs"]["model"], ["19", 0])
+        self.assertTrue(chained["8"]["inputs"]["prompt"].startswith("r34l1sm, "))
+
+        std_realism = PIPELINE.build_api_prompt(
+            precision="fp8",
+            prompt="R34L1SM, close up",
+            width=768,
+            height=1344,
+            length=124,
+            steps=20,
+            seed=12,
+            output_prefix="out/std_real",
+            task="fl2va",
+            turbo=False,
+            realism_strength=0.75,
+        )
+        self.assertNotIn("5", std_realism)
+        self.assertEqual(std_realism["19"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(std_realism["8"]["inputs"]["prompt"], "R34L1SM, close up")
+
+        with patch.object(sys, "argv", [
+            "minimax_h3_pipeline.py",
+            "--comfyui", "/workspace/ComfyUI",
+            "--realism-lora", "0.8",
+            "--output-dir", "/tmp/out",
+        ]):
+            args = PIPELINE.parse_args()
+        self.assertEqual(args.realism_lora, 0.8)
+
+    def test_ref2va_supports_ref_videos_and_prompt_tags(self):
+        self.assertEqual(
+            PIPELINE.normalize_ref_prompt("{{ref 1}} walks like {{video 1}} with {{audio 2}}"),
+            "<Picture 1> walks like <Video 1> with <Audio 2>",
+        )
+        graph = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="{{ref 1}} copies motion from {{video 1}} and voice {{audio 1}}",
+            width=768,
+            height=1344,
+            length=124,
+            steps=4,
+            seed=21,
+            output_prefix="out/r2v_vid",
+            task="ref2va",
+            turbo=True,
+            ref_image_names=["char.png"],
+            ref_video_names=["catwalk_ref.mp4", "camera_ref.mov"],
+            ref_audio_names=["runway.wav"],
+        )
+        self.assertEqual(
+            graph["8"]["inputs"]["prompt"],
+            "<Picture 1> copies motion from <Video 1> and voice <Audio 1>",
+        )
+        self.assertEqual(graph["40"]["class_type"], "LoadVideo")
+        self.assertEqual(graph["40"]["inputs"]["file"], "catwalk_ref.mp4")
+        self.assertEqual(graph["41"]["class_type"], "LoadVideo")
+        self.assertEqual(graph["41"]["inputs"]["file"], "camera_ref.mov")
+        self.assertEqual(graph["8"]["inputs"]["ref_videos.ref_video_0"], ["40", 0])
+        self.assertEqual(graph["8"]["inputs"]["ref_videos.ref_video_1"], ["41", 0])
+        self.assertEqual(graph["8"]["inputs"]["ref_audios.ref_audio_0"], ["30", 0])
+
+        with self.assertRaisesRegex(ValueError, "tối đa 3 video"):
+            PIPELINE.build_api_prompt(
+                precision="int8",
+                prompt="x",
+                width=768,
+                height=1344,
+                length=124,
+                steps=4,
+                seed=1,
+                output_prefix="out/r2v_vid",
+                task="ref2va",
+                ref_video_names=["1.mp4", "2.mp4", "3.mp4", "4.mp4"],
+            )
+
+        with patch.object(sys, "argv", [
+            "minimax_h3_pipeline.py",
+            "--comfyui", "/workspace/ComfyUI",
+            "--task", "ref2va",
+            "--videos", "ref1.mp4", "ref2.mp4",
+            "--audios", "voice.wav",
+            "--output-dir", "/tmp/out",
+        ]):
+            args = PIPELINE.parse_args()
+        self.assertEqual(args.videos, ["ref1.mp4", "ref2.mp4"])
+        self.assertEqual(args.audios, ["voice.wav"])
+
+
+class MiniMaxH3CharacterSwapTest(unittest.TestCase):
+    def test_builds_character_swap_model_specs(self):
+        specs = INSTALLER.build_model_specs(
+            "int8",
+            include_turbo=False,
+            task="ref2va",
+            include_character_swap=True,
+        )
+        self.assertIn("minimax_h3_ref2va_pruned_int8_convrot.safetensors", specs)
+        self.assertIn(INSTALLER.VIDEO_VAE_FP16_NAME, specs)
+        self.assertIn(INSTALLER.DMD_TURBO_LORA_REF2V_NAME, specs)
+        self.assertIn(INSTALLER.CHARACTER_SWAP_LORA_NAME, specs)
+        self.assertNotIn(INSTALLER.TURBO_LORA_REF2V_NAME, specs)
+        self.assertNotIn("minimax_h3_video_vae_int8_convrot.safetensors", specs)
+        self.assertEqual(len(specs), 6)
+
+    def test_adapt_swap_canvas_and_fit_frame_count(self):
+        self.assertEqual(SWAP.adapt_swap_canvas(576, 768), (576, 768))
+        self.assertEqual(SWAP.adapt_swap_canvas(1080, 1920), (544, 960))
+        self.assertEqual(SWAP.adapt_swap_canvas(1920, 1080), (960, 544))
+        self.assertEqual(SWAP.fit_frame_count(5.0, 10.0), 124)
+        self.assertEqual(SWAP.fit_frame_count(7.0, 4.5), 107)
+        self.assertEqual(SWAP.fit_frame_count(7.0, 4.5) % 17, 5)
+        with self.assertRaises(RuntimeError):
+            SWAP.fit_frame_count(5.0, 0.1)
+
+    def test_character_swap_prompt_and_api_graph(self):
+        auto_prompt = SWAP.build_character_swap_prompt(
+            "Female in beige dress",
+            prop_description="two stacks of pink-red banknotes",
+            num_refs=2,
+        )
+        self.assertTrue(auto_prompt.startswith("body_swap: subject_definitions:"))
+        self.assertIn("<Picture 1> and <Picture 2>", auto_prompt)
+        self.assertIn("especially two stacks of pink-red banknotes", auto_prompt)
+
+        verbatim = "body_swap: subject_definitions: <Subject 1> is the Female shown in <Picture 1>.  summary: s  detailed_description: d"
+        with_prop = SWAP.build_character_swap_prompt(verbatim, prop_description="black mic", num_refs=1)
+        self.assertTrue(with_prop.startswith(verbatim))
+        self.assertIn("especially black mic", with_prop)
+
+        graph = SWAP.build_character_swap_api_prompt(
+            precision="int8",
+            prompt=auto_prompt,
+            width=576,
+            height=768,
+            length=124,
+            steps=8,
+            seed=42,
+            output_prefix="gpu-cloud-runner/job1/MINIMAX_H3_CHARACTER_SWAP",
+            guide_video_name="guide.mp4",
+            ref_image_names=["char.png", "face.png"],
+        )
+        self.assertEqual(graph["3"]["inputs"]["vae_name"], INSTALLER.VIDEO_VAE_FP16_NAME)
+        self.assertEqual(graph["5"]["class_type"], "MiniMaxH3SigmaShift")
+        self.assertEqual(graph["6"]["class_type"], "LoadVideo")
+        self.assertEqual(graph["6"]["inputs"]["file"], "guide.mp4")
+        self.assertEqual(graph["7"]["class_type"], "GetVideoComponents")
+        self.assertEqual(graph["8"]["inputs"]["ref_images.ref_image_0"], ["30", 0])
+        self.assertEqual(graph["8"]["inputs"]["ref_images.ref_image_1"], ["31", 0])
+        self.assertEqual(graph["21"]["class_type"], "EmptyMiniMaxH3LatentAV")
+        self.assertEqual(graph["18"]["class_type"], "MiniMaxH3AddGuide")
+        self.assertEqual(graph["18"]["inputs"]["frame_idx"], 0)
+        self.assertEqual(graph["18"]["inputs"]["audio"], ["7", 1])
+        self.assertEqual(graph["22"]["inputs"]["lora_name"], INSTALLER.DMD_TURBO_LORA_REF2V_NAME)
+        self.assertEqual(graph["23"]["inputs"]["lora_name"], INSTALLER.CHARACTER_SWAP_LORA_NAME)
+        self.assertEqual(graph["10"]["inputs"]["cfg"], 1.0)
+        self.assertEqual(graph["11"]["inputs"]["sampler_name"], "euler")
+        self.assertEqual(graph["16"]["inputs"]["audio"], ["7", 1])
+        self.assertEqual(graph["16"]["inputs"]["fps"], 24.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 
 
 if __name__ == "__main__":
