@@ -1,0 +1,9 @@
+---
+description: Use automatic Modal placement and get approval before pinning a GPU Cloud Runner region.
+alwaysApply: true
+---
+
+# Modal region selection
+
+- When launching or retrying a Modal Sandbox for GPU Cloud Runner, omit `--region` so Modal selects the container region automatically.
+- Before adding `--region`, changing a pinned region, or changing any configuration that pins a region, ask the user to approve the specific region and wait for their answer. This also applies when automatic placement fails or cannot meet a location requirement.

@@ -11,3 +11,7 @@ Example:
 Created [report.md](/absolute/path/to/report.md).
 Updated [app.ts](/absolute/path/to/src/app.ts:42).
 ```
+
+# Modal GPU Cloud Runner
+
+Follow [the Modal region rule](.cursor/rules/modal-region.mdc) when configuring, launching, or retrying a Modal Sandbox.
