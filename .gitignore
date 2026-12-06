@@ -26,9 +26,16 @@ uploads/*
 !uploads/.gitkeep
 test-output/
 *.onnx
+*.pth
+*.pt
+*.safetensors
 *.wav
 *.mp4
+*.mov
+*.raw
 *.zip
+.build/
+rea-video/work/
 Muse-Studio-*.zip
 
 # Local app runtime / browser profiles (can be huge)

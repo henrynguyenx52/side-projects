@@ -1,0 +1,173 @@
+{
+  "settings": {
+    "mode": "e",
+    "duration": 15,
+    "draw_percent": 60,
+    "ink_percent": 35,
+    "width": 1280,
+    "height": 720,
+    "fit": "cover",
+    "fps": 24,
+    "paper_color": "#ffffff",
+    "device": "cpu",
+    "encoder": "cpu",
+    "quality": 24,
+    "encoder_preset": "p4",
+    "cpu_preset": "fast",
+    "render_batch_size": 2,
+    "seed": 42,
+    "subject_first": true,
+    "subject_resolution": 1024,
+    "subject_threshold": 0.5,
+    "clean_ink": true,
+    "grid_edge": 10,
+    "adaptive_block": 15,
+    "adaptive_c": 10.0,
+    "clahe_clip": 2.0,
+    "palette_colors": 16,
+    "min_region_area": 80,
+    "saturation": 1.0,
+    "brush_ratio": 0.12,
+    "brush_min": 24.0,
+    "brush_max": 92.0,
+    "stroke_angle": 12.0,
+    "travel_speed_ratio": 1.5,
+    "path_samples": 4097,
+    "show_hand": true,
+    "hand_scale": 1.0,
+    "wrist_degrees": 11.0,
+    "wrist_frequency": 0.55,
+    "finger_motion": 1.0,
+    "shadow_strength": 1.0,
+    "draw_tip_x": 0,
+    "draw_tip_y": 0,
+    "color_tip_x": 0,
+    "color_tip_y": 0,
+    "rig_json": "{}",
+    "ink_json": "{}"
+  },
+  "device": "cpu",
+  "encoder": "cpu",
+  "width": 1280,
+  "height": 720,
+  "fps": 24,
+  "frames": 360,
+  "duration": 15.0,
+  "phase_seconds": {
+    "draw": 3.15,
+    "color": 5.85,
+    "hold": 6.0
+  },
+  "hand_frames": {
+    "draw": 76,
+    "color": 139
+  },
+  "plan_cache_hit": false,
+  "wall_seconds": 7.504065958026331,
+  "bytes": 2070765,
+  "plan": {
+    "version": "v181e-subject-native-background-clusters-1",
+    "grid_cells": 7759,
+    "palette_regions": 408,
+    "subject_pixels": 347896,
+    "cluster_backend": "opencv-cpu",
+    "cluster_requested_backend": "cpu",
+    "cluster_seed": 42,
+    "cluster_selected_backend": "opencv-cpu",
+    "cluster_fast_path": "",
+    "cluster_dtype": "float32",
+    "cluster_pixels": 921600,
+    "cluster_colors": 16,
+    "cluster_attempts": 3,
+    "cluster_max_iter": 10,
+    "cluster_epsilon": 1.0,
+    "cluster_initialization": "kmeans++ / 3 D2 trials",
+    "cluster_centers": [
+      [
+        93.08075714111328,
+        158.91183471679688,
+        136.82919311523438
+      ],
+      [
+        173.66119384765625,
+        132.1343231201172,
+        132.2948455810547
+      ],
+      [
+        228.6759033203125,
+        128.57330322265625,
+        126.83584594726562
+      ],
+      [
+        56.9300651550293,
+        133.08377075195312,
+        127.80414581298828
+      ],
+      [
+        142.82144165039062,
+        139.9312286376953,
+        155.61691284179688
+      ],
+      [
+        116.70513916015625,
+        135.60911560058594,
+        133.24362182617188
+      ],
+      [
+        17.442520141601562,
+        129.84979248046875,
+        127.55155181884766
+      ],
+      [
+        74.35271453857422,
+        134.69297790527344,
+        129.74220275878906
+      ],
+      [
+        191.1011962890625,
+        141.8626251220703,
+        153.40379333496094
+      ],
+      [
+        93.21528625488281,
+        136.13926696777344,
+        137.78639221191406
+      ],
+      [
+        56.61034393310547,
+        151.1849365234375,
+        135.58551025390625
+      ],
+      [
+        199.809326171875,
+        131.28927612304688,
+        132.7123260498047
+      ],
+      [
+        38.14213943481445,
+        136.5231170654297,
+        129.91067504882812
+      ],
+      [
+        142.72525024414062,
+        133.07638549804688,
+        130.986083984375
+      ],
+      [
+        169.933349609375,
+        145.161865234375,
+        154.29771423339844
+      ],
+      [
+        113.69923400878906,
+        138.6724853515625,
+        154.4411163330078
+      ]
+    ],
+    "cluster_fallback_reason": "",
+    "cluster_compactness": 100846138.92909709,
+    "brush_strokes": 275,
+    "travel_pixels": 35256.888079882374,
+    "greedy_travel_pixels": 38899.891800179525
+  }
+}
