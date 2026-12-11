@@ -17,21 +17,37 @@ const imageInput = form.elements.images;
 const videoInput = form.elements.videos;
 const audioInput = form.elements.audios;
 const imageZone = imageInput.closest('.dropzone');
+const imageDropTrigger = document.querySelector('#image-drop-trigger');
+const imageAddButton = document.querySelector('#image-add-btn');
+const imageClearButton = document.querySelector('#image-clear-btn');
+const imagePreviewGrid = document.querySelector('#image-preview-grid');
 const videoZone = videoInput.closest('.dropzone');
 const audioZone = audioInput?.closest('.dropzone');
+const selectedImages = [];
+const imagePreviewUrls = new WeakMap();
 const commandField = document.querySelector('#model-command-field');
 const commandTokens = form.querySelector('.tokens');
-const aigcOption = form.querySelector('.aigc-option');
 const minimaxOptions = document.querySelector('#minimax-options');
 const minimaxDuration = document.querySelector('#minimax-duration');
-const minimaxRatio = document.querySelector('#minimax-ratio');
+const minimaxStartWrap = document.querySelector('#minimax-start-wrap');
+const minimaxStart = document.querySelector('#minimax-start');
+const minimaxResolution = document.querySelector('#minimax-ratio');
 const minimaxGuideWrap = document.querySelector('#minimax-guide-wrap');
 const minimaxGuideFirst = document.querySelector('#minimax-guide-first');
 const minimaxRealismLora = document.querySelector('#minimax-realism-lora');
+const minimaxUpscalePreset = document.querySelector('#minimax-upscale-preset');
+const minimaxUpscaleEdgeWrap = document.querySelector('#minimax-upscale-edge-wrap');
+const minimaxUpscaleShortEdge = document.querySelector('#minimax-upscale-short-edge');
+const codecopsdOptions = document.querySelector('#codecopsd-options');
+const codecopsdPictureSize = document.querySelector('#codecopsd-picture-size');
+const codecopsdVideoSize = document.querySelector('#codecopsd-video-size');
+const codecopsdPruning = document.querySelector('#codecopsd-pruning');
+const codecopsdSolAttn = document.querySelector('#codecopsd-sol-attn');
+const codecopsdKeepAudio = document.querySelector('#codecopsd-keep-audio');
 const swapOptions = document.querySelector('#swap-options');
 const swapDuration = document.querySelector('#swap-duration');
 const swapStart = document.querySelector('#swap-start');
-const swapRatio = document.querySelector('#swap-ratio');
+const swapResolution = document.querySelector('#swap-ratio');
 const swapProp = document.querySelector('#swap-prop');
 const seedvr2Options = document.querySelector('#seedvr2-options');
 const seedvr2Model = document.querySelector('#seedvr2-model');
@@ -42,13 +58,31 @@ const flashvsrMode = document.querySelector('#flashvsr-mode');
 const flashvsrScale = document.querySelector('#flashvsr-scale');
 const flashvsrShortEdge = document.querySelector('#flashvsr-short-edge');
 const flashvsrColorFix = document.querySelector('#flashvsr-color-fix');
-const standaloneCleanerPresets = ['aigc_clean', 'aigc_wan'];
+const relayvsrOptions = document.querySelector('#relayvsr-options');
+const relayvsrShortEdge = document.querySelector('#relayvsr-short-edge');
+const relayvsrDetailWrap = document.querySelector('#relayvsr-detail-wrap');
+const relayvsrDetail = document.querySelector('#relayvsr-detail');
+const relayvsrOffloadWrap = document.querySelector('#relayvsr-offload-wrap');
+const relayvsrOffload = document.querySelector('#relayvsr-offload');
+const relayvsrPreserveNative = document.querySelector('#relayvsr-preserve-native');
+const rtxVsrOptions = document.querySelector('#rtx-vsr-options');
+const rtxVsrQuality = document.querySelector('#rtx-vsr-quality');
+const rtxVsrSize = document.querySelector('#rtx-vsr-size');
+const rtxVsrSharpen = document.querySelector('#rtx-vsr-sharpen');
 const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
-const minimaxH3Ref2vaPresets = ['minimax_h3_ref2va', 'minimax_h3_ref2va_turbo'];
+const minimaxH3Ref2vaPresets = [
+  'minimax_h3_ref2va',
+  'minimax_h3_ref2va_turbo',
+  'minimax_h3_ref2va_turbo_8step',
+  'minimax_h3_codecopsd_extra',
+];
+const minimaxH3CodecopsdPresets = ['minimax_h3_codecopsd_extra'];
 const minimaxH3RunPresets = [...minimaxH3Fl2vaPresets, ...minimaxH3Ref2vaPresets];
 const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
 const seedvr2Presets = ['seedvr2_upscale'];
 const flashvsrPresets = ['flashvsr_upscale'];
+const relayvsrPresets = ['relayvsr_x2_int8_convrot', 'relayvsr_x2_original'];
+const rtxVsrPreset = 'rtx_vsr_upscale';
 const minimaxH3InstallPresets = ['minimax_h3_install', 'minimax_h3_install_all'];
 const installOnlyPresets = ['scail2_install', 'scail2_full_install', ...minimaxH3InstallPresets];
 let eventSource;
@@ -58,7 +92,6 @@ const seenLogs = new Set();
 const LAST_JOB_KEY = 'gpu-cloud-runner:lastJobId';
 const minimaxPythonSelector = 'PYTHON=""; for P in /venv/main/bin/python /opt/conda/bin/python python3; do if command -v "$P" >/dev/null 2>&1 && "$P" -c "import torch" 2>/dev/null; then PYTHON="$P"; break; fi; done; if [ -z "$PYTHON" ]; then if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; fi';
 const presetCommands = {
-  rvm: 'if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; if command -v uv >/dev/null; then uv pip install --python "$PYTHON" av pims tqdm pillow; else "$PYTHON" -m pip install --quiet av pims tqdm pillow; fi && "$PYTHON" {runner} --inputs {videos} --output-dir {output_dir}',
   scail2_install: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --output-dir {output_dir}`,
   scail2_run: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --output-dir {output_dir}`,
   minimax_h3_install: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task fl2va --output-dir {output_dir} --precision auto --realism`,
@@ -67,9 +100,14 @@ const presetCommands = {
   minimax_h3_fl2va_turbo: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task fl2va --images {images} --prompt {prompt} --duration 7 --turbo --precision auto --output-dir {output_dir}`,
   minimax_h3_ref2va: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --precision auto --output-dir {output_dir}`,
   minimax_h3_ref2va_turbo: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --turbo --precision auto --output-dir {output_dir}`,
+  minimax_h3_ref2va_turbo_8step: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --turbo-8step --precision auto --output-dir {output_dir}`,
+  minimax_h3_codecopsd_extra: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --codecopsd-extra --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --precision auto --output-dir {output_dir}`,
   minimax_h3_character_swap: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --images {images} --video {videos} --prompt {prompt} --prop {prop} --duration 5 --start 0 --precision auto --output-dir {output_dir}`,
   seedvr2_upscale: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --dit-model seedvr2_7b_int8_convrot.safetensors --short-edge 1080 --color-correction lab --output-dir {output_dir}`,
   flashvsr_upscale: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --mode tiny-long --scale 4 --short-edge 1080 --output-dir {output_dir}`,
+  relayvsr_x2_int8_convrot: `${minimaxPythonSelector}; "$PYTHON" {runner} --preset relayvsr_x2_int8_convrot --comfyui /workspace/ComfyUI --inputs {videos} --short-edge 0 --detail 1.0 --output-dir {output_dir}`,
+  relayvsr_x2_original: `${minimaxPythonSelector}; "$PYTHON" {runner} --preset relayvsr_x2_original --comfyui /workspace/ComfyUI --lightx2v /workspace/LightX2V --inputs {videos} --short-edge 0 --offload auto --output-dir {output_dir}`,
+  [rtxVsrPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --inputs {videos} --output-dir {output_dir}`,
   custom: 'python /opt/model/run.py --images {images} --videos {videos} --prompt {prompt} --output {output_dir}',
 };
 presetCommands.scail2_full = presetCommands.scail2_run;
@@ -82,13 +120,24 @@ const statusMeta = {
   running: ['Model đang chạy', 55], cleaning: ['Đang xoá watermark AIGC', 65], downloading: ['Đang tải kết quả', 85], completed: ['Hoàn tất', 100], failed: ['Thất bại', 100],
 };
 
+function syncMiniMaxResolution(resolution) {
+  const field = form.elements.command;
+  const command = field.value.replace(/\s+--(?:ratio|width|height)(?:\s+|=)\S+/g, '');
+  if (!resolution) {
+    field.value = command;
+    return;
+  }
+  const [width, height] = resolution.split('x');
+  field.value = command.replace('--output-dir', `--width ${width} --height ${height} --output-dir`);
+}
+
 function syncMiniMaxCommand() {
   const preset = modelPreset.value;
   if (!minimaxH3RunPresets.includes(preset)) return;
   let cmd = form.elements.command.value;
   const duration = minimaxDuration.value || '15';
-  const ratio = minimaxRatio.value || '';
   const isRef2va = minimaxH3Ref2vaPresets.includes(preset);
+  const isCodecopsd = minimaxH3CodecopsdPresets.includes(preset);
 
   if (/--duration\s+\S+/.test(cmd)) {
     cmd = cmd.replace(/--duration\s+\S+/, `--duration ${duration}`);
@@ -96,13 +145,8 @@ function syncMiniMaxCommand() {
     cmd = `${cmd} --duration ${duration}`;
   }
 
-  cmd = cmd.replace(/\s+--ratio\s+\S+/g, '');
-  if (ratio) {
-    cmd = cmd.replace('--output-dir', `--ratio ${ratio} --output-dir`);
-  }
-
   cmd = cmd.replace(/\s+--guide-first/g, '');
-  if (isRef2va && minimaxGuideFirst.checked) {
+  if (isRef2va && !isCodecopsd && minimaxGuideFirst.checked) {
     cmd = cmd.replace('--output-dir', '--guide-first --output-dir');
   }
 
@@ -111,9 +155,52 @@ function syncMiniMaxCommand() {
     cmd = cmd.replace('--output-dir', '--realism-lora 0.8 --output-dir');
   }
 
+  cmd = cmd.replace(/\s+--upscale-preset\s+\S+/g, '');
+  cmd = cmd.replace(/\s+--upscale-short-edge\s+\S+/g, '');
+  const upscalePreset = minimaxUpscalePreset?.value || 'none';
+  minimaxUpscaleEdgeWrap?.classList.toggle('hidden', upscalePreset === 'none');
+  if (upscalePreset !== 'none') {
+    cmd = cmd.replace('--output-dir', `--upscale-preset ${upscalePreset} --output-dir`);
+    const upscaleEdge = minimaxUpscaleShortEdge?.value || '0';
+    if (upscaleEdge !== '0') {
+      cmd = cmd.replace('--output-dir', `--upscale-short-edge ${upscaleEdge} --output-dir`);
+    }
+  }
+
+  cmd = cmd.replace(/\s+--picture-size\s+\S+/g, '');
+  cmd = cmd.replace(/\s+--video-size\s+\S+/g, '');
+  cmd = cmd.replace(/\s+--no-codecopsd/g, '');
+  cmd = cmd.replace(/\s+--no-sol-attn/g, '');
+  if (isCodecopsd) {
+    const picSize = codecopsdPictureSize?.value || 'adjusted';
+    const vidSize = codecopsdVideoSize?.value || 'adjusted';
+    if (picSize !== 'adjusted') {
+      cmd = cmd.replace('--output-dir', `--picture-size ${picSize} --output-dir`);
+    }
+    if (vidSize !== 'adjusted') {
+      cmd = cmd.replace('--output-dir', `--video-size ${vidSize} --output-dir`);
+    }
+    if (codecopsdPruning && !codecopsdPruning.checked) {
+      cmd = cmd.replace('--output-dir', '--no-codecopsd --output-dir');
+    }
+    if (codecopsdSolAttn && !codecopsdSolAttn.checked) {
+      cmd = cmd.replace('--output-dir', '--no-sol-attn --output-dir');
+    }
+  }
+
   cmd = cmd.replace(/\s+--videos\s+\{videos\}/g, '');
+  cmd = cmd.replace(/\s+--start\s+\S+/g, '');
+  cmd = cmd.replace(/\s+--keep-video-audio/g, '');
+  const rawStart = Number.parseFloat(minimaxStart?.value || '0');
+  const start = Number.isFinite(rawStart) && rawStart > 0 ? String(rawStart) : '';
   if (isRef2va && videoInput.files.length > 0) {
     cmd = cmd.replace('--output-dir', '--videos {videos} --output-dir');
+    if (start) {
+      cmd = cmd.replace('--output-dir', `--start ${start} --output-dir`);
+    }
+    if (isCodecopsd && codecopsdKeepAudio?.checked) {
+      cmd = cmd.replace('--output-dir', '--keep-video-audio --output-dir');
+    }
   }
 
   cmd = cmd.replace(/\s+--audios\s+\{audios\}/g, '');
@@ -130,7 +217,6 @@ function syncSwapCommand() {
   const duration = swapDuration?.value || '5';
   const rawStart = Number.parseFloat(swapStart?.value || '0');
   const start = Number.isFinite(rawStart) && rawStart >= 0 ? String(rawStart) : '0';
-  const ratio = swapRatio?.value || '';
 
   if (/--duration\s+\S+/.test(cmd)) {
     cmd = cmd.replace(/--duration\s+\S+/, `--duration ${duration}`);
@@ -142,11 +228,6 @@ function syncSwapCommand() {
     cmd = cmd.replace(/--start\s+\S+/, `--start ${start}`);
   } else {
     cmd = `${cmd} --start ${start}`;
-  }
-
-  cmd = cmd.replace(/\s+--ratio\s+\S+/g, '');
-  if (ratio) {
-    cmd = cmd.replace('--output-dir', `--ratio ${ratio} --output-dir`);
   }
 
   form.elements.command.value = cmd;
@@ -197,35 +278,84 @@ function syncFlashvsrCommand() {
   form.elements.command.value = cmd;
 }
 
+function syncRelayvsrCommand() {
+  const preset = modelPreset.value;
+  if (!relayvsrPresets.includes(preset)) return;
+  let cmd = form.elements.command.value;
+  const shortEdge = relayvsrShortEdge?.value || '0';
+  const detail = relayvsrDetail?.value || '1.0';
+  const offload = relayvsrOffload?.value || 'auto';
+  const preserveNative = Boolean(relayvsrPreserveNative?.checked);
+
+  cmd = /--short-edge\s+\S+/.test(cmd)
+    ? cmd.replace(/--short-edge\s+\S+/, `--short-edge ${shortEdge}`)
+    : `${cmd} --short-edge ${shortEdge}`;
+  cmd = cmd.replace(/\s+--preserve-native/g, '');
+  if (preserveNative && shortEdge !== '0') {
+    cmd = cmd.replace('--output-dir', '--preserve-native --output-dir');
+  }
+  if (preset === 'relayvsr_x2_int8_convrot') {
+    cmd = /--detail\s+\S+/.test(cmd)
+      ? cmd.replace(/--detail\s+\S+/, `--detail ${detail}`)
+      : cmd.replace('--output-dir', `--detail ${detail} --output-dir`);
+  } else {
+    cmd = /--offload\s+\S+/.test(cmd)
+      ? cmd.replace(/--offload\s+\S+/, `--offload ${offload}`)
+      : cmd.replace('--output-dir', `--offload ${offload} --output-dir`);
+  }
+  form.elements.command.value = cmd;
+}
+
+function syncRtxVsrCommand() {
+  if (modelPreset.value !== rtxVsrPreset) return;
+  const sharpen = rtxVsrSharpen.value === 'light' ? ' --sharpen' : '';
+  form.elements.command.value = `${presetCommands[rtxVsrPreset]} --quality ${rtxVsrQuality.value} --size ${rtxVsrSize.value}${sharpen}`;
+}
+
 function updatePreset() {
   const preset = modelPreset.value;
-  const standaloneCleaner = standaloneCleanerPresets.includes(preset);
   const isMiniMaxRun = minimaxH3RunPresets.includes(preset);
   const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(preset);
+  const isCodecopsd = minimaxH3CodecopsdPresets.includes(preset);
   const isMiniMaxSwap = minimaxH3SwapPresets.includes(preset);
   const isSeedvr2 = seedvr2Presets.includes(preset);
   const isFlashvsr = flashvsrPresets.includes(preset);
+  const isRelayvsr = relayvsrPresets.includes(preset);
+  const isRtxVsr = preset === rtxVsrPreset;
+  const isUpscale = isSeedvr2 || isFlashvsr || isRelayvsr || isRtxVsr;
   const isMiniMaxInstall = minimaxH3InstallPresets.includes(preset);
-  const hideImageZone = standaloneCleaner || isMiniMaxInstall || isSeedvr2 || isFlashvsr;
+  const hideImageZone = isMiniMaxInstall || isUpscale;
   const hideVideoZone = (isMiniMaxRun && !isMiniMaxRef2va) || isMiniMaxInstall;
   const showAudioZone = isMiniMaxRef2va;
   form.elements.command.value = presetCommands[preset] ?? '';
-  form.elements.command.disabled = standaloneCleaner;
-  commandField.classList.toggle('hidden', standaloneCleaner);
-  commandTokens.classList.toggle('hidden', standaloneCleaner);
+  form.elements.command.disabled = false;
+  commandField.classList.remove('hidden');
+  commandTokens.classList.remove('hidden');
   minimaxOptions.classList.toggle('hidden', !isMiniMaxRun);
-  minimaxGuideWrap.classList.toggle('hidden', !isMiniMaxRef2va);
-  if (!isMiniMaxRef2va) minimaxGuideFirst.checked = false;
-  if (isMiniMaxRun) syncMiniMaxCommand();
+  minimaxStartWrap?.classList.toggle('hidden', !isMiniMaxRef2va);
+  minimaxGuideWrap.classList.toggle('hidden', !isMiniMaxRef2va || isCodecopsd);
+  codecopsdOptions?.classList.toggle('hidden', !isCodecopsd);
+  if (!isMiniMaxRef2va || isCodecopsd) minimaxGuideFirst.checked = false;
+  if (isMiniMaxRun) {
+    syncMiniMaxCommand();
+    syncMiniMaxResolution(minimaxResolution.value);
+  }
   swapOptions?.classList.toggle('hidden', !isMiniMaxSwap);
   if (swapProp) swapProp.disabled = !isMiniMaxSwap;
-  if (isMiniMaxSwap) syncSwapCommand();
+  if (isMiniMaxSwap) {
+    syncSwapCommand();
+    syncMiniMaxResolution(swapResolution.value);
+  }
   seedvr2Options?.classList.toggle('hidden', !isSeedvr2);
   if (isSeedvr2) syncSeedvr2Command();
   flashvsrOptions?.classList.toggle('hidden', !isFlashvsr);
   if (isFlashvsr) syncFlashvsrCommand();
-  form.elements.cleanAigc.disabled = standaloneCleaner || isMiniMaxInstall;
-  aigcOption.classList.toggle('hidden', standaloneCleaner || isMiniMaxInstall);
+  relayvsrOptions?.classList.toggle('hidden', !isRelayvsr);
+  relayvsrDetailWrap?.classList.toggle('hidden', preset !== 'relayvsr_x2_int8_convrot');
+  relayvsrOffloadWrap?.classList.toggle('hidden', preset !== 'relayvsr_x2_original');
+  if (isRelayvsr) syncRelayvsrCommand();
+  rtxVsrOptions.classList.toggle('hidden', !isRtxVsr);
+  if (isRtxVsr) syncRtxVsrCommand();
   const isScail2V53 = preset === 'scail2_run_v53';
   imageInput.disabled = hideImageZone;
   imageZone.classList.toggle('hidden', hideImageZone);
@@ -249,25 +379,21 @@ function updatePreset() {
           : 'PNG, JPG, WEBP…';
   videoInput.disabled = hideVideoZone;
   videoZone.classList.toggle('hidden', hideVideoZone);
-  videoInput.accept = standaloneCleaner ? '.mp4,.mov,.m4v' : 'video/*';
-  videoZone.querySelector('strong').textContent = standaloneCleaner
-    ? 'Video cần xử lý'
-    : (isSeedvr2 || isFlashvsr)
-      ? 'Video cần upscale (1–10 video)'
-      : isMiniMaxSwap
-        ? 'Video gốc cần swap (1 video)'
-        : isMiniMaxRef2va
-          ? 'Video tham chiếu (tối đa 3)'
-          : 'Video reference';
-  videoZone.querySelector('small').textContent = standaloneCleaner
-    ? 'MP4, MOV, M4V'
-    : (isSeedvr2 || isFlashvsr)
-      ? 'MP4, MOV, WEBM · Upscale tuần tự và giữ audio gốc'
-      : isMiniMaxSwap
-        ? 'MP4, MOV, WEBM · Tự cắt theo giây bắt đầu & thời lượng'
-        : isMiniMaxRef2va
-          ? 'Thứ tự chọn = <Video 1>, <Video 2>… trong Prompt'
-          : 'MP4, MOV, WEBM…';
+  videoInput.accept = 'video/*';
+  videoZone.querySelector('strong').textContent = isUpscale
+    ? 'Video cần upscale (1–10 video)'
+    : isMiniMaxSwap
+      ? 'Video gốc cần swap (1 video)'
+      : isMiniMaxRef2va
+        ? 'Video tham chiếu (tối đa 3)'
+        : 'Video reference';
+  videoZone.querySelector('small').textContent = isUpscale
+    ? 'MP4, MOV, WEBM · Upscale tuần tự và giữ audio gốc'
+    : isMiniMaxSwap
+      ? 'MP4, MOV, WEBM · Tự cắt theo giây bắt đầu & thời lượng'
+      : isMiniMaxRef2va
+        ? 'Thứ tự chọn = <Video 1>, <Video 2>… trong Prompt'
+        : 'MP4, MOV, WEBM…';
   if (audioInput && audioZone) {
     audioInput.disabled = !showAudioZone;
     audioZone.classList.toggle('hidden', !showAudioZone);
@@ -285,29 +411,40 @@ function updatePreset() {
     minimax_h3_fl2va: ['MiniMax H3 FL2VA · 20 steps + Audio', 'Chọn 0–2 ảnh (1 ảnh = First Frame, 2 ảnh = First + Last Frame) và nhập Prompt. Tự tải song song (aria2c x16), chọn INT8 (cu130) hoặc FP8, bật SageAttention & expandable CUDA.'],
     minimax_h3_fl2va_turbo: ['MiniMax H3 FL2VA · Turbo 8 steps + Audio', 'Chạy nhanh gấp ~2.5x với 8-step Lightning LoRA + SageAttention + NVFP4 Qwen3-VL. Chọn 0–2 ảnh (First/Last Frame) và nhập Prompt.'],
     minimax_h3_ref2va_turbo: ['MiniMax H3 Ref2VA · Turbo 4 steps + Audio', 'Khoá mặt/dáng/giọng bằng tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>). Tự giữ tỷ lệ 9:16, ref_image_size=max; thêm --guide-first để ghim <Picture 1> làm Frame 0.'],
+    minimax_h3_ref2va_turbo_8step: ['MiniMax H3 Ref2VA · Turbo 8 steps + Audio', 'Dùng LoRA lightx2v Ref2V 8-step v1.1 (768p) để khoá mặt/dáng/giọng chi tiết hơn bản 4 steps. Chọn tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>); thêm --guide-first để ghim <Picture 1> làm Frame 0.'],
+    minimax_h3_codecopsd_extra: ['MiniMax H3 Ref2VA · CodecOPSD Extra Accelerated (6 steps)', 'Tích hợp chính thức CodecOPSD + Pika H3 Flex (6 steps) + TAEH3 + Sol-Attn + Sol-H3-VAE + NVENC. Hỗ trợ ảnh-only (VD: <Picture 1> người, <Picture 2> outfit, <Picture 3> background) hoặc thay nền theo động tác từ <Video 1> (tuỳ chọn).'],
     minimax_h3_ref2va: ['MiniMax H3 Ref2VA · 20 steps + Audio', 'Khoá nhân vật, chuyển động & giọng chất lượng cao (20 steps + SageAttention). Chọn tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>).'],
     minimax_h3_character_swap: ['MiniMax H3 Character Swap · Giữ đồ vật + Audio', 'Chọn 1–9 ảnh nhân vật (<Picture 1>…) và 1 video gốc. Tự cắt/chuẩn hoá 24 fps, giữ tỷ lệ video gốc, nạp Character Swap LoRA v1.1 + DMD 8-step Turbo và giữ âm thanh gốc.'],
     seedvr2_upscale: ['SeedVR2 Upscale · Native ComfyUI + Audio', 'Chọn từ 1 đến 10 video. Mặc định dùng seedvr2_7b_int8_convrot (chạy vừa L4 22 GB VRAM), tự chia temporal chunk tránh OOM, chỉnh màu LAB và giữ nguyên FPS + audio gốc.'],
     flashvsr_upscale: ['FlashVSR v1.1 · Tiny Long + Audio', 'Chọn từ 1 đến 10 video (tối thiểu 21 frame). Mặc định dùng Tiny Long (streaming low-VRAM cho L4) ở 4x rồi đưa về 1080p, bật tiling + color fix và giữ nguyên FPS + audio gốc.'],
+    relayvsr_x2_int8_convrot: ['RelayVSR X2 · INT8 ConvRot (ComfyUI Native)', 'Chọn từ 1 đến 10 video (tối ưu cho video MiniMax H3 768×1344 → 1536×2688). Dùng node native RelayVSRConditioning + VSRDecode (1 step, euler/simple, CFG 1.0), giữ nguyên FPS + audio gốc, tuỳ chọn Lanczos về 1080p.'],
+    relayvsr_x2_original: ['RelayVSR X2 · Original BF16 (LightX2V)', 'Chọn từ 1 đến 10 video. Dùng checkpoint gốc wan_x2 + flash_x2 qua LightX2V (venv riêng, không sửa môi trường ComfyUI). Ưu tiên Full GPU, tự chuyển block offload nếu thiếu VRAM; báo lỗi rõ nếu vẫn OOM (không tự hạ INT8).'],
+    [rtxVsrPreset]: ['NVIDIA RTX Video Super Resolution', 'Chọn 1–10 video SDR. Lần đầu tự cài NVIDIA VFX trên GPU cloud. Xử lý từng frame, giữ audio và ghi tốc độ thực tế trong run-report.json.'],
     minimax_h3_install_all: ['MiniMax H3 (FL2VA + Ref2VA) installer', 'Cài ComfyUI/SageAttention song song lúc tải đồng thời cả 7 file FL2VA + Ref2VA (tối đa 8 luồng aria2c x16; cần đĩa trống ~75–80 GiB).'],
     minimax_h3_install: ['MiniMax H3 FL2VA installer', 'Cài ComfyUI + SageAttention + aria2c và tải song song bộ model MiniMax H3 FL2VA (tự nhận INT8 cho CUDA 13+ hoặc FP8).'],
-    rvm: ['RVM test flow', 'Xuất preview nền xanh, foreground và alpha matte cho mỗi video.'],
-    aigc_clean: ['Xoá watermark AIGC trên GPU', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. App chạy 2D VAE SynthID + làm sạch audio/lưới pixel rồi tải về Local outputs.'],
-    aigc_wan: ['Xoá watermark AIGC bằng Wan 2.1 (10 steps)', 'Chọn từ 1 đến 10 video MP4, MOV hoặc M4V. Chạy Wan 720p BF16 (chunk 81f, strength 0.45), làm sạch audio + phá lưới pixel và upscale về độ phân giải gốc.'],
   };
   const [title, description] = notes[preset] || ['', ''];
   note.querySelector('strong').textContent = title;
   note.querySelector('span').textContent = description;
+  renderImagePreviews();
 }
 
 modelPreset.addEventListener('change', updatePreset);
 minimaxDuration.addEventListener('change', syncMiniMaxCommand);
-minimaxRatio.addEventListener('change', syncMiniMaxCommand);
+minimaxStart?.addEventListener('input', syncMiniMaxCommand);
+minimaxResolution.addEventListener('change', () => syncMiniMaxResolution(minimaxResolution.value));
 minimaxGuideFirst.addEventListener('change', syncMiniMaxCommand);
 minimaxRealismLora?.addEventListener('change', syncMiniMaxCommand);
+minimaxUpscalePreset?.addEventListener('change', syncMiniMaxCommand);
+minimaxUpscaleShortEdge?.addEventListener('change', syncMiniMaxCommand);
+codecopsdPictureSize?.addEventListener('change', syncMiniMaxCommand);
+codecopsdVideoSize?.addEventListener('change', syncMiniMaxCommand);
+codecopsdPruning?.addEventListener('change', syncMiniMaxCommand);
+codecopsdSolAttn?.addEventListener('change', syncMiniMaxCommand);
+codecopsdKeepAudio?.addEventListener('change', syncMiniMaxCommand);
 swapDuration?.addEventListener('change', syncSwapCommand);
 swapStart?.addEventListener('input', syncSwapCommand);
-swapRatio?.addEventListener('change', syncSwapCommand);
+swapResolution.addEventListener('change', () => syncMiniMaxResolution(swapResolution.value));
 seedvr2Model?.addEventListener('change', syncSeedvr2Command);
 seedvr2ShortEdge?.addEventListener('change', syncSeedvr2Command);
 seedvr2Color?.addEventListener('change', syncSeedvr2Command);
@@ -315,6 +452,13 @@ flashvsrMode?.addEventListener('change', syncFlashvsrCommand);
 flashvsrScale?.addEventListener('change', syncFlashvsrCommand);
 flashvsrShortEdge?.addEventListener('change', syncFlashvsrCommand);
 flashvsrColorFix?.addEventListener('change', syncFlashvsrCommand);
+relayvsrShortEdge?.addEventListener('change', syncRelayvsrCommand);
+relayvsrDetail?.addEventListener('change', syncRelayvsrCommand);
+relayvsrOffload?.addEventListener('change', syncRelayvsrCommand);
+relayvsrPreserveNative?.addEventListener('change', syncRelayvsrCommand);
+rtxVsrQuality.addEventListener('change', syncRtxVsrCommand);
+rtxVsrSize.addEventListener('change', syncRtxVsrCommand);
+rtxVsrSharpen.addEventListener('change', syncRtxVsrCommand);
 updatePreset();
 
 void (async () => {
@@ -368,6 +512,7 @@ cancelJobButton.addEventListener('click', async () => {
 });
 
 for (const input of form.querySelectorAll('.dropzone input')) {
+  if (input === imageInput) continue;
   const zone = input.closest('.dropzone');
   input.addEventListener('change', () => {
     renderSelected(input);
@@ -377,8 +522,204 @@ for (const input of form.querySelectorAll('.dropzone input')) {
   for (const event of ['dragleave', 'drop']) zone.addEventListener(event, () => zone.classList.remove('drag'));
 }
 
+function getImageOrderLabel(index, preset) {
+  const num = index + 1;
+  if (minimaxH3Ref2vaPresets.includes(preset) || minimaxH3SwapPresets.includes(preset)) {
+    return `Ảnh ${num} · <Picture ${num}>`;
+  }
+  if (minimaxH3Fl2vaPresets.includes(preset)) {
+    return num === 1 ? 'Ảnh 1 · First' : num === 2 ? 'Ảnh 2 · Last' : `Ảnh ${num}`;
+  }
+  if (preset === 'scail2_run_v53') {
+    return num === 1 ? 'Ảnh 1 · Toàn thân' : num === 2 ? 'Ảnh 2 · Cận mặt' : `Ảnh ${num}`;
+  }
+  return `Ảnh ${num}`;
+}
+
+function getImagePreviewUrl(file) {
+  let url = imagePreviewUrls.get(file);
+  if (!url) {
+    url = URL.createObjectURL(file);
+    imagePreviewUrls.set(file, url);
+  }
+  return url;
+}
+
+function releaseImagePreviewUrl(file) {
+  const url = imagePreviewUrls.get(file);
+  if (url) {
+    URL.revokeObjectURL(url);
+    imagePreviewUrls.delete(file);
+  }
+}
+
+function syncImageInputFiles() {
+  if (typeof DataTransfer !== 'function') return;
+  try {
+    const dt = new DataTransfer();
+    for (const file of selectedImages) dt.items.add(file);
+    imageInput.files = dt.files;
+  } catch {
+    // Ignore browsers that block programmatic FileList assignment; submit reads selectedImages directly.
+  }
+}
+
+function renderImagePreviews() {
+  if (!imagePreviewGrid || !imageClearButton) return;
+  const preset = modelPreset.value;
+  imageClearButton.classList.toggle('hidden', selectedImages.length === 0);
+  imagePreviewGrid.classList.toggle('hidden', selectedImages.length === 0);
+  imagePreviewGrid.innerHTML = '';
+  selectedImages.forEach((file, index) => {
+    const card = document.createElement('div');
+    card.className = 'image-card';
+
+    const top = document.createElement('div');
+    top.className = 'image-card-top';
+    const badge = document.createElement('span');
+    badge.className = 'image-order-badge';
+    badge.textContent = getImageOrderLabel(index, preset);
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'image-remove-btn';
+    removeBtn.textContent = 'Xoá';
+    removeBtn.title = `Xoá ${file.name}`;
+    removeBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const [removed] = selectedImages.splice(index, 1);
+      if (removed) releaseImagePreviewUrl(removed);
+      syncImageInputFiles();
+      renderImagePreviews();
+      syncMiniMaxCommand();
+    });
+    top.append(badge, removeBtn);
+
+    const thumbWrap = document.createElement('div');
+    thumbWrap.className = 'image-thumb-wrap';
+    const img = document.createElement('img');
+    img.src = getImagePreviewUrl(file);
+    img.alt = file.name;
+    thumbWrap.appendChild(img);
+
+    const foot = document.createElement('div');
+    foot.className = 'image-card-foot';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'image-card-name';
+    nameEl.textContent = file.name;
+    nameEl.title = file.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'image-card-meta';
+    const sizeEl = document.createElement('span');
+    sizeEl.textContent = formatBytes(file.size);
+    const moveGroup = document.createElement('div');
+    moveGroup.className = 'image-move-group';
+
+    const leftBtn = document.createElement('button');
+    leftBtn.type = 'button';
+    leftBtn.className = 'image-move-btn';
+    leftBtn.textContent = '←';
+    leftBtn.title = 'Đưa lên trước';
+    leftBtn.disabled = index === 0;
+    leftBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (index === 0) return;
+      [selectedImages[index - 1], selectedImages[index]] = [selectedImages[index], selectedImages[index - 1]];
+      syncImageInputFiles();
+      renderImagePreviews();
+    });
+
+    const rightBtn = document.createElement('button');
+    rightBtn.type = 'button';
+    rightBtn.className = 'image-move-btn';
+    rightBtn.textContent = '→';
+    rightBtn.title = 'Đưa ra sau';
+    rightBtn.disabled = index === selectedImages.length - 1;
+    rightBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (index >= selectedImages.length - 1) return;
+      [selectedImages[index], selectedImages[index + 1]] = [selectedImages[index + 1], selectedImages[index]];
+      syncImageInputFiles();
+      renderImagePreviews();
+    });
+
+    moveGroup.append(leftBtn, rightBtn);
+    meta.append(sizeEl, moveGroup);
+    foot.append(nameEl, meta);
+    card.append(top, thumbWrap, foot);
+    imagePreviewGrid.appendChild(card);
+  });
+}
+
+function addSelectedImages(files) {
+  const incoming = [...files].filter((file) => (
+    file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
+  ));
+  if (!incoming.length) return;
+  for (const file of incoming) {
+    if (selectedImages.length >= 10) break;
+    selectedImages.push(file);
+  }
+  syncImageInputFiles();
+  renderImagePreviews();
+  syncMiniMaxCommand();
+}
+
+function openImagePicker() {
+  if (imageInput.disabled) return;
+  imageInput.value = '';
+  imageInput.click();
+}
+
+imageInput.addEventListener('change', () => {
+  addSelectedImages(imageInput.files);
+});
+
+imageAddButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  openImagePicker();
+});
+
+imageClearButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  while (selectedImages.length) releaseImagePreviewUrl(selectedImages.pop());
+  imageInput.value = '';
+  syncImageInputFiles();
+  renderImagePreviews();
+  syncMiniMaxCommand();
+});
+
+imageDropTrigger?.addEventListener('click', openImagePicker);
+
+imageDropTrigger?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    openImagePicker();
+  }
+});
+
+if (imageZone) {
+  for (const eventName of ['dragenter', 'dragover']) {
+    imageZone.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      imageZone.classList.add('drag');
+    });
+  }
+  imageZone.addEventListener('dragleave', (event) => {
+    if (!imageZone.contains(event.relatedTarget)) imageZone.classList.remove('drag');
+  });
+  imageZone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    imageZone.classList.remove('drag');
+    if (!imageInput.disabled && event.dataTransfer?.files?.length) {
+      addSelectedImages(event.dataTransfer.files);
+    }
+  });
+}
+
 function renderSelected(input) {
   const list = input.closest('.dropzone').querySelector('.file-list');
+  if (!list) return;
   list.innerHTML = [...input.files].map((file) => `<span>${escapeHtml(file.name)} · ${formatBytes(file.size)}</span>`).join('');
 }
 
@@ -414,24 +755,23 @@ testButton.addEventListener('click', async () => {
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const standaloneCleaner = standaloneCleanerPresets.includes(modelPreset.value);
-  const images = imageInput.disabled ? 0 : imageInput.files.length;
+  const images = imageInput.disabled ? 0 : selectedImages.length;
   const videos = videoInput.disabled ? 0 : videoInput.files.length;
   const audios = !audioInput || audioInput.disabled ? 0 : audioInput.files.length;
   const promptText = form.elements.prompt.value.trim();
-  if (standaloneCleaner && (videos < 1 || videos > 10 || [...videoInput.files].some((file) => !/\.(mp4|mov|m4v)$/i.test(file.name)))) {
-    return showFormError('Chọn từ 1 đến 10 video MP4, MOV hoặc M4V để xoá watermark AIGC.');
-  }
   const installOnly = installOnlyPresets.includes(modelPreset.value);
   const isMiniMaxRun = minimaxH3RunPresets.includes(modelPreset.value);
   const isMiniMaxRef2va = minimaxH3Ref2vaPresets.includes(modelPreset.value);
   const isMiniMaxSwap = minimaxH3SwapPresets.includes(modelPreset.value);
   const isSeedvr2 = seedvr2Presets.includes(modelPreset.value);
   const isFlashvsr = flashvsrPresets.includes(modelPreset.value);
+  const isRelayvsr = relayvsrPresets.includes(modelPreset.value);
+  const isRtxVsr = modelPreset.value === rtxVsrPreset;
+  if (isRtxVsr && (videos < 1 || videos > 10)) return showFormError('NVIDIA RTX VSR cần từ 1 đến 10 video.');
   if (!images && !videos && !installOnly && !isMiniMaxRun) return showFormError('Chọn ít nhất một ảnh hoặc video reference.');
-  if (modelPreset.value === 'rvm' && !videos) return showFormError('RVM cần ít nhất một video reference.');
   if (isSeedvr2 && (videos < 1 || videos > 10)) return showFormError('SeedVR2 Upscale cần từ 1 đến 10 video.');
   if (isFlashvsr && (videos < 1 || videos > 10)) return showFormError('FlashVSR Upscale cần từ 1 đến 10 video.');
+  if (isRelayvsr && (videos < 1 || videos > 10)) return showFormError('RelayVSR X2 Upscale cần từ 1 đến 10 video.');
   const scail2Run = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'].includes(modelPreset.value);
   if (modelPreset.value === 'scail2_run_v53' && (images < 1 || images > 2)) {
     return showFormError('SCAIL2 v5.3 cần 1 hoặc 2 ảnh reference (1: Toàn thân, 2: Cận cảnh mặt).');
@@ -451,8 +791,8 @@ form.addEventListener('submit', async (event) => {
   resetConsole();
   try {
     const data = new FormData(form);
+    data.delete('images');
     if (modelPreset.value === 'scail2_full_install' || minimaxH3InstallPresets.includes(modelPreset.value)) {
-      data.delete('images');
       data.delete('videos');
       data.delete('audios');
     } else if (isMiniMaxRun && !isMiniMaxRef2va) {
@@ -460,7 +800,9 @@ form.addEventListener('submit', async (event) => {
       data.delete('audios');
     } else if (!isMiniMaxRef2va) {
       data.delete('audios');
-      if (isSeedvr2 || isFlashvsr) data.delete('images');
+    }
+    if (!imageInput.disabled) {
+      for (const file of selectedImages) data.append('images', file);
     }
     const response = await fetch('/api/jobs', { method: 'POST', body: data });
     const payload = await response.json();

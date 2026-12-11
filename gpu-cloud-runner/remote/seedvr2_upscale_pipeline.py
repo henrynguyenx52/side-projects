@@ -229,6 +229,58 @@ def build_seedvr2_api_prompt(
     }
 
 
+def patch_seedvr2_nodes(comfyui):
+    """Chunk SeedVR2PostProcessing color correction over time to prevent host RAM OOM on 52 GiB machines."""
+    nodes_path = comfyui / "comfy_extras" / "nodes_seedvr.py"
+    if not nodes_path.is_file():
+        return
+    text = nodes_path.read_text(encoding="utf-8")
+    old_block = (
+        "        if color_correction_method in (\"lab\", \"wavelet\", \"adain\"):\n"
+        "            reference_5d = reference_full[:b, :t, :, :, :]\n"
+        "            reference_5d = cls._resize_reference(reference_5d, target_h, target_w)\n"
+        "            output_device = decoded_5d.device\n"
+        "            decoded_raw = cls._to_seedvr2_raw(decoded_5d)\n"
+        "            reference_raw = cls._to_seedvr2_raw(reference_5d)\n"
+        "            decoded_flat = decoded_raw.permute(0, 1, 4, 2, 3).reshape(b * t, decoded_raw.shape[4], target_h, target_w)\n"
+        "            reference_flat = reference_raw.permute(0, 1, 4, 2, 3).reshape(b * t, reference_raw.shape[4], target_h, target_w)\n"
+        "            output = cls._color_transfer_chunked(\n"
+        "                decoded_flat, reference_flat, output_device, color_correction_method,\n"
+        "            )\n"
+        "            output = output.reshape(b, t, output.shape[1], output.shape[2], output.shape[3]).permute(0, 1, 3, 4, 2)\n"
+        "            output = output.add(1.0).div(2.0).clamp(0.0, 1.0)"
+    )
+    new_block = (
+        "        if color_correction_method in (\"lab\", \"wavelet\", \"adain\"):\n"
+        "            reference_5d = reference_full[:b, :t, :, :, :]\n"
+        "            output_device = decoded_5d.device\n"
+        "            output = None\n"
+        "            chunk_t = 16\n"
+        "            for start_t in range(0, t, chunk_t):\n"
+        "                end_t = min(start_t + chunk_t, t)\n"
+        "                cur_t = end_t - start_t\n"
+        "                ref_slice = cls._resize_reference(reference_5d[:, start_t:end_t, :, :, :], target_h, target_w)\n"
+        "                dec_slice = decoded_5d[:, start_t:end_t, :, :, :]\n"
+        "                dec_raw = cls._to_seedvr2_raw(dec_slice)\n"
+        "                ref_raw = cls._to_seedvr2_raw(ref_slice)\n"
+        "                dec_flat = dec_raw.permute(0, 1, 4, 2, 3).reshape(b * cur_t, dec_raw.shape[4], target_h, target_w)\n"
+        "                ref_flat = ref_raw.permute(0, 1, 4, 2, 3).reshape(b * cur_t, ref_raw.shape[4], target_h, target_w)\n"
+        "                del dec_raw, ref_raw\n"
+        "                chunk_out = cls._color_transfer_chunked(\n"
+        "                    dec_flat, ref_flat, output_device, color_correction_method,\n"
+        "                )\n"
+        "                del dec_flat, ref_flat\n"
+        "                chunk_out = chunk_out.reshape(b, cur_t, chunk_out.shape[1], chunk_out.shape[2], chunk_out.shape[3]).permute(0, 1, 3, 4, 2)\n"
+        "                chunk_out = chunk_out.add_(1.0).div_(2.0).clamp_(0.0, 1.0)\n"
+        "                if output is None:\n"
+        "                    output = torch.empty((b, t, target_h, target_w, chunk_out.shape[4]), device=output_device, dtype=chunk_out.dtype)\n"
+        "                output[:, start_t:end_t, :, :, :].copy_(chunk_out)\n"
+        "                del chunk_out"
+    )
+    if old_block in text:
+        nodes_path.write_text(text.replace(old_block, new_block, 1), encoding="utf-8")
+
+
 def ensure_seedvr2_comfyui(comfyui, output_dir, dit_model, timings):
     emit_progress(12, "Kiểm tra ComfyUI, PyTorch & SeedVR2 native")
     with installer.record_stage(timings, "pytorch"):
@@ -241,6 +293,7 @@ def ensure_seedvr2_comfyui(comfyui, output_dir, dit_model, timings):
             tools_fut.result()
             if git_fut is not None:
                 git_fut.result()
+        patch_seedvr2_nodes(comfyui)
 
     cuda_info = installer.detect_cuda_environment(sys.executable)
     models = build_seedvr2_model_specs(dit_model)
@@ -309,6 +362,8 @@ def main():
 
     sage_enabled = bool(summary.get("sageattention", True))
     vram_gib = float(summary["cuda_info"].get("vram_gib") or 0.0)
+    ram_gib = installer.detect_system_ram_gib()
+    cache_none = 0 < ram_gib <= 64.0
     seed = args.seed if args.seed >= 0 else random.SystemRandom().randint(1, 2**53 - 1)
 
     job_tag = output_dir.parent.name.replace("/", "_")
@@ -325,10 +380,17 @@ def main():
 
     try:
         attn_label = "SageAttention + expandable CUDA" if sage_enabled else "PyTorch SDPA + expandable CUDA"
+        if cache_none:
+            attn_label += " · cache-none"
         emit_progress(46, f"Khởi động ComfyUI ({attn_label})")
         with installer.record_stage(timings, "comfyui_start"):
             process, log_file = h3.start_comfyui(
-                comfyui, port, comfy_log, vram_gib=vram_gib, use_sage_attention=sage_enabled
+                comfyui,
+                port,
+                comfy_log,
+                vram_gib=vram_gib,
+                use_sage_attention=sage_enabled,
+                cache_none=cache_none,
             )
 
         total_videos = len(input_paths)
@@ -372,7 +434,7 @@ def main():
                     flush=True,
                 )
                 try:
-                    h3.run_api_prompt(port, api_prompt, steps=1)
+                    h3.run_api_prompt(port, api_prompt, steps=1, process=process)
                 except Exception as error:
                     if log_file is not None:
                         log_file.flush()
@@ -409,6 +471,8 @@ def main():
             "temporal_overlap": args.temporal_overlap,
             "frames_per_chunk": args.frames_per_chunk,
             "sageattention": sage_enabled,
+            "ram_gib": ram_gib,
+            "cache_none": cache_none,
             "seed": seed,
             "cuda_info": summary["cuda_info"],
             "models": summary["models"],

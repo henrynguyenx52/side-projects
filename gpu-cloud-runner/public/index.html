@@ -1,256 +1,425 @@
 <!doctype html>
 <html lang="vi">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Upload reference files, run a model on a cloud GPU over SSH, and receive outputs locally." />
-    <title>GPU Cloud Runner</title>
-    <link rel="stylesheet" href="/styles.css" />
-  </head>
-  <body>
-    <div class="noise"></div>
-    <header class="topbar">
-      <a class="brand" href="/" aria-label="GPU Cloud Runner home">
-        <span class="brand-mark"><i></i><i></i><i></i></span>
-        <span>GPU Cloud Runner</span>
-      </a>
-      <div class="local-badge"><span></span> WARP · Direct SSH</div>
-    </header>
 
-    <main>
-      <section class="hero">
-        <p class="eyebrow">LOCAL CONTROL PLANE / REMOTE COMPUTE</p>
-        <h1>Đẩy reference lên cloud.<br /><em>Kéo kết quả về local.</em></h1>
-        <p class="lede">Native OpenSSH chạy theo system route của WARP. Upload và download bằng SCP trực tiếp, không đi qua proxy hay SSH client viết bằng JavaScript.</p>
-      </section>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description"
+    content="Upload reference files, run a model on a cloud GPU over SSH, and receive outputs locally." />
+  <title>GPU Cloud Runner</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
 
-      <form id="runner-form" class="workspace">
-        <div class="config-stack">
-          <section class="panel">
-            <div class="panel-heading">
-              <div><span class="step">01</span><h2>Kết nối GPU</h2></div>
-              <button type="button" class="button secondary" id="test-ssh">Test SSH</button>
+<body>
+  <div class="noise"></div>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="GPU Cloud Runner home">
+      <span class="brand-mark"><i></i><i></i><i></i></span>
+      <span>GPU Cloud Runner</span>
+    </a>
+    <div class="local-badge"><span></span> WARP · Direct SSH</div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">LOCAL CONTROL PLANE / REMOTE COMPUTE</p>
+      <h1>Đẩy reference lên cloud.<br /><em>Kéo kết quả về local.</em></h1>
+      <p class="lede">Native OpenSSH chạy theo system route của WARP. Upload và download bằng SCP trực tiếp, không đi
+        qua proxy hay SSH client viết bằng JavaScript.</p>
+    </section>
+
+    <form id="runner-form" class="workspace">
+      <div class="config-stack">
+        <section class="panel">
+          <div class="panel-heading">
+            <div><span class="step">01</span>
+              <h2>Kết nối GPU</h2>
             </div>
-            <label class="field command-field">
-              <span>SSH command</span>
-              <input name="sshCommand" placeholder="ssh -p 22 -i ~/.ssh/id_ed25519 root@DIRECT_IP" spellcheck="false" autocomplete="off" required />
-            </label>
-            <p class="field-help">App lấy direct host, port và key từ command. <code>-L</code>/<code>-R</code> được bỏ qua; WARP tự áp dụng qua system route.</p>
-            <div id="ssh-result" class="inline-message hidden"></div>
-          </section>
+            <button type="button" class="button secondary" id="test-ssh">Test SSH</button>
+          </div>
+          <label class="field command-field">
+            <span>SSH command</span>
+            <input name="sshCommand" placeholder="ssh -p 22 -i ~/.ssh/id_ed25519 root@DIRECT_IP" spellcheck="false"
+              autocomplete="off" required />
+          </label>
+          <p class="field-help">App lấy direct host, port và key từ command. <code>-L</code>/<code>-R</code> được bỏ
+            qua; WARP tự áp dụng qua system route.</p>
+          <div id="ssh-result" class="inline-message hidden"></div>
+        </section>
 
-          <section class="panel">
-            <div class="panel-heading"><div><span class="step">02</span><h2>Reference files</h2></div><span class="limit">Tối đa 10 file / loại</span></div>
-            <div class="drop-grid">
-              <label class="dropzone" data-type="image">
-                <input name="images" type="file" accept="image/*" multiple />
+        <section class="panel">
+          <div class="panel-heading">
+            <div><span class="step">02</span>
+              <h2>Reference files</h2>
+            </div><span class="limit">Tối đa 10 file / loại</span>
+          </div>
+          <div class="drop-grid">
+            <div class="dropzone image-dropzone" data-type="image" id="image-dropzone">
+              <input name="images" type="file" accept="image/*" multiple />
+              <div class="image-drop-head" id="image-drop-trigger" role="button" tabindex="0">
                 <span class="drop-icon image-icon"></span>
-                <strong>Ảnh reference</strong>
-                <small>PNG, JPG, WEBP…</small>
-                <div class="file-list"></div>
-              </label>
-              <label class="dropzone" data-type="video">
-                <input name="videos" type="file" accept="video/*" multiple />
-                <span class="drop-icon video-icon"></span>
-                <strong>Video reference</strong>
-                <small>MP4, MOV, WEBM…</small>
-                <div class="file-list"></div>
-              </label>
-              <label class="dropzone hidden" data-type="audio">
-                <input name="audios" type="file" accept="audio/*" multiple disabled />
-                <span class="drop-icon audio-icon"></span>
-                <strong>Audio tham chiếu (tối đa 3)</strong>
-                <small>WAV, MP3, M4A · &lt;Audio 1&gt;…</small>
-                <div class="file-list"></div>
-              </label>
+                <div class="image-drop-copy">
+                  <strong>Ảnh reference</strong>
+                  <small>PNG, JPG, WEBP…</small>
+                </div>
+                <div class="image-drop-actions">
+                  <button type="button" class="button secondary image-add-btn" id="image-add-btn">+ Thêm ảnh</button>
+                  <button type="button" class="image-clear-btn hidden" id="image-clear-btn">Xoá tất cả</button>
+                </div>
+              </div>
+              <div class="image-preview-grid hidden" id="image-preview-grid"></div>
             </div>
-          </section>
+            <label class="dropzone" data-type="video">
+              <input name="videos" type="file" accept="video/*" multiple />
+              <span class="drop-icon video-icon"></span>
+              <strong>Video reference</strong>
+              <small>MP4, MOV, WEBM…</small>
+              <div class="file-list"></div>
+            </label>
+            <label class="dropzone hidden" data-type="audio">
+              <input name="audios" type="file" accept="audio/*" multiple disabled />
+              <span class="drop-icon audio-icon"></span>
+              <strong>Audio tham chiếu (tối đa 3)</strong>
+              <small>WAV, MP3, M4A · &lt;Audio 1&gt;…</small>
+              <div class="file-list"></div>
+            </label>
+          </div>
+        </section>
 
-          <section class="panel">
-            <div class="panel-heading"><div><span class="step">03</span><h2>Model command</h2></div></div>
-            <label class="field"><span>Preset</span><select name="preset" id="model-preset">
+        <section class="panel">
+          <div class="panel-heading">
+            <div><span class="step">03</span>
+              <h2>Model command</h2>
+            </div>
+          </div>
+          <label class="field"><span>Preset</span><select name="preset" id="model-preset">
               <option value="scail2_run">SCAIL2 v4.6 · máy yếu (FP8) · 15 giây</option>
               <option value="scail2_run_20s">SCAIL2 v5.2 (RTX 4090 · 24GB FP8) · tối đa 20 giây</option>
-              <option value="scail2_run_v53">SCAIL2 v5.3 (RTX 4090 · 2 ảnh toàn thân + cận mặt · Context) · tối đa 20 giây</option>
+              <option value="scail2_run_v53">SCAIL2 v5.3 (RTX 4090 · 2 ảnh toàn thân + cận mặt · Context) · tối đa 20
+                giây</option>
               <option value="scail2_full">SCAIL2 v4.6 · máy khỏe (FP16) · 15 giây</option>
               <option value="scail2_full_install">Máy khỏe (FP16) · chỉ cài setup</option>
               <option value="scail2_install">Máy yếu (FP8) · chỉ cài setup</option>
               <option value="minimax_h3_fl2va">MiniMax H3 FL2VA · 768p + Audio (20 steps · SageAttention)</option>
-              <option value="minimax_h3_fl2va_turbo">MiniMax H3 FL2VA · Turbo 8 steps + Audio (Nhanh · SageAttention)</option>
-              <option value="minimax_h3_ref2va_turbo">MiniMax H3 Ref2VA · Turbo 4 steps + Audio (Khoá nhân vật · &lt;Picture N&gt;)</option>
-              <option value="minimax_h3_ref2va">MiniMax H3 Ref2VA · 20 steps + Audio (Khoá nhân vật · &lt;Picture N&gt;)</option>
-              <option value="minimax_h3_character_swap">MiniMax H3 Character Swap · Giữ đồ vật + Audio (8 steps)</option>
+              <option value="minimax_h3_fl2va_turbo">MiniMax H3 FL2VA · Turbo 8 steps + Audio (Nhanh · SageAttention)
+              </option>
+              <option value="minimax_h3_ref2va_turbo">MiniMax H3 Ref2VA · Turbo 4 steps + Audio (Khoá nhân vật ·
+                &lt;Picture N&gt;)</option>
+              <option value="minimax_h3_ref2va_turbo_8step">MiniMax H3 Ref2VA · Turbo 8 steps + Audio (768p · Chi tiết
+                cao hơn)</option>
+              <option value="minimax_h3_codecopsd_extra">MiniMax H3 Ref2VA · CodecOPSD Extra (6 steps · Thay nền +
+                Audio)</option>
+              <option value="minimax_h3_ref2va">MiniMax H3 Ref2VA · 20 steps + Audio (Khoá nhân vật · &lt;Picture N&gt;)
+              </option>
+              <option value="minimax_h3_character_swap">MiniMax H3 Character Swap · Giữ đồ vật + Audio (8 steps)
+              </option>
               <option value="seedvr2_upscale">SeedVR2 Upscale · 7B INT8 ConvRot + Audio (1–10 video)</option>
               <option value="flashvsr_upscale">FlashVSR v1.1 · Tiny Long + Audio (1–10 video)</option>
-              <option value="minimax_h3_install_all">MiniMax H3 (FL2VA + Ref2VA) · cài &amp; tải song song cả 2 bộ</option>
+              <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot ComfyUI + Audio (1–10 video)</option>
+              <option value="relayvsr_x2_original">RelayVSR X2 · Original BF16 LightX2V + Audio (1–10 video)</option>
+              <option value="rtx_vsr_upscale">NVIDIA RTX VSR · Upscale + Audio (1–10 video)</option>
+              <option value="minimax_h3_install_all">MiniMax H3 (FL2VA + Ref2VA) · cài &amp; tải song song cả 2 bộ
+              </option>
               <option value="minimax_h3_install">MiniMax H3 FL2VA · chỉ cài setup &amp; tải model song song</option>
-              <option value="rvm">Robust Video Matting · MobileNetV3</option>
-              <option value="aigc_clean">Chỉ xoá watermark AIGC · SynthID</option>
-              <option value="aigc_wan">Chỉ xoá watermark AIGC · Wan 2.1 (10 steps)</option>
               <option value="custom">Custom command</option>
             </select></label>
-            <div class="preset-note" id="preset-note"><strong>SCAIL2 v4.6 · tối đa 15 giây</strong><span>Chọn đúng 1 ảnh và 1 video. App tự giới hạn 450 frame, chạy workflow low-memory và tải MP4 về local.</span></div>
-            <div class="minimax-options hidden" id="minimax-options">
-              <label class="field">
-                <span>Thời lượng</span>
-                <select id="minimax-duration">
-                  <option value="5">5 giây</option>
-                  <option value="7">7 giây</option>
-                  <option value="8">8 giây</option>
-                  <option value="10">10 giây</option>
-                  <option value="12">12 giây</option>
-                  <option value="15" selected>15 giây</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Tỷ lệ khung hình</span>
-                <select id="minimax-ratio">
-                  <option value="9:16" selected>9:16 (Dọc · 768×1344)</option>
-                  <option value="16:9">16:9 (Ngang · 1344×768)</option>
-                  <option value="1:1">1:1 (Vuông · 768×768)</option>
-                  <option value="">Theo ảnh gốc</option>
-                </select>
-              </label>
-              <label class="aigc-option minimax-guide-option hidden" id="minimax-guide-wrap">
-                <input type="checkbox" id="minimax-guide-first" />
-                <span><strong>Ghim Frame 0 (--guide-first)</strong><small>Chỉ bật nếu &lt;Picture 1&gt; là khung hình mở đầu, tắt nếu &lt;Picture 1&gt; là Character Sheet.</small></span>
-              </label>
-              <label class="aigc-option minimax-realism-option" id="minimax-realism-wrap">
-                <input type="checkbox" id="minimax-realism-lora" checked />
-                <span><strong>Realism People LoRA (0.8 · r34l1sm)</strong><small>Tăng chi tiết da, ánh sáng thật và giảm mặt nhựa (fal/MiniMax-H3-Realism-People-LoRA).</small></span>
-              </label>
-            </div>
-            <div class="minimax-options hidden" id="swap-options">
-              <label class="field">
-                <span>Thời lượng đoạn swap</span>
-                <select id="swap-duration">
-                  <option value="5" selected>5 giây (~5.17s · 124f)</option>
-                  <option value="7">7 giây (~7.29s · 175f)</option>
-                  <option value="8">8 giây (~8.00s · 192f)</option>
-                  <option value="10">10 giây (~10.12s · 243f)</option>
-                  <option value="12">12 giây (~12.25s · 294f)</option>
-                  <option value="15">15 giây (~15.08s · 362f)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Bắt đầu từ giây</span>
-                <input id="swap-start" type="number" min="0" step="0.1" value="0" />
-              </label>
-              <label class="field">
-                <span>Tỷ lệ / Khung hình</span>
-                <select id="swap-ratio">
-                  <option value="" selected>Theo video gốc (giữ nguyên tỷ lệ)</option>
-                  <option value="9:16">9:16 (Dọc · 544×960)</option>
-                  <option value="3:4">3:4 (Dọc · 576×768)</option>
-                  <option value="16:9">16:9 (Ngang · 960×544)</option>
-                  <option value="1:1">1:1 (Vuông · 704×704)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Đồ vật cầm tay cần giữ <small>(tuỳ chọn)</small></span>
-                <input id="swap-prop" name="prop" type="text" placeholder="vd: two stacks of pink-red banknotes" disabled />
-              </label>
-            </div>
-            <div class="minimax-options hidden" id="seedvr2-options">
-              <label class="field">
-                <span>Model SeedVR2</span>
-                <select id="seedvr2-model">
-                  <option value="seedvr2_7b_int8_convrot.safetensors" selected>7B INT8 ConvRot (Khuyên dùng L4/G4 · 7.76 GiB)</option>
-                  <option value="seedvr2_7b_sharp_int8_convrot.safetensors">7B Sharp INT8 ConvRot (Nét cao · 7.76 GiB)</option>
-                  <option value="seedvr2_7b_fp8_e4m3fn.safetensors">7B FP8 E4M3FN (CUDA cũ / A100 · 7.68 GiB)</option>
-                  <option value="seedvr2_3b_int8_convrot.safetensors">3B INT8 ConvRot (Nhẹ, nhanh · 3.22 GiB)</option>
-                  <option value="seedvr2_7b_fp16.safetensors">7B FP16 (15.35 GiB · ưu tiên G4 / 48GB+)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Cạnh ngắn mục tiêu</span>
-                <select id="seedvr2-short-edge">
-                  <option value="1080" selected>1080p (Full HD)</option>
-                  <option value="720">720p (HD)</option>
-                  <option value="1440">1440p (2K)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Chỉnh màu</span>
-                <select id="seedvr2-color">
-                  <option value="lab" selected>LAB (Giữ màu gốc tự nhiên)</option>
-                  <option value="wavelet">Wavelet (Giữ chi tiết nét)</option>
-                  <option value="adain">AdaIN (Nhanh)</option>
-                  <option value="none">Tắt</option>
-                </select>
-              </label>
-            </div>
-            <div class="minimax-options hidden" id="flashvsr-options">
-              <label class="field">
-                <span>Chế độ FlashVSR v1.1</span>
-                <select id="flashvsr-mode">
-                  <option value="tiny-long" selected>Tiny Long (Low VRAM · Khuyên dùng L4)</option>
-                  <option value="tiny">Tiny (Nhanh cho clip ngắn)</option>
-                  <option value="full">Full (Wan2.1 VAE · Nặng VRAM)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Scale nội bộ</span>
-                <select id="flashvsr-scale">
-                  <option value="4" selected>4x (Chất lượng tốt nhất)</option>
-                  <option value="2">2x (Nhanh &amp; nhẹ nhất)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Độ phân giải xuất</span>
-                <select id="flashvsr-short-edge">
-                  <option value="1080" selected>1080p (Full HD)</option>
-                  <option value="0">Giữ nguyên kích thước 2x / 4x</option>
-                  <option value="720">720p (HD)</option>
-                  <option value="1440">1440p (2K)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Chỉnh màu (Color Fix)</span>
-                <select id="flashvsr-color-fix">
-                  <option value="true" selected>Bật (Giữ màu gốc)</option>
-                  <option value="false">Tắt</option>
-                </select>
-              </label>
-            </div>
-            <label class="field"><span>Remote workspace</span><input name="remoteBase" value="/workspace/gpu-jobs" required /></label>
-            <label class="field command-field" id="model-command-field">
-              <span>Command</span>
-              <textarea name="command" rows="5" spellcheck="false" required>if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --output-dir {output_dir}</textarea>
+          <div class="preset-note" id="preset-note"><strong>SCAIL2 v4.6 · tối đa 15 giây</strong><span>Chọn đúng 1 ảnh
+              và 1 video. App tự giới hạn 450 frame, chạy workflow low-memory và tải MP4 về local.</span></div>
+          <div class="minimax-options hidden" id="minimax-options">
+            <label class="field">
+              <span>Thời lượng</span>
+              <select id="minimax-duration">
+                <option value="5">5 giây</option>
+                <option value="7">7 giây</option>
+                <option value="8">8 giây</option>
+                <option value="10">10 giây</option>
+                <option value="12">12 giây</option>
+                <option value="15" selected>15 giây</option>
+              </select>
             </label>
-            <div class="tokens" aria-label="Available placeholders">
-              <button type="button" data-token="{runner}">{runner}</button><button type="button" data-token="{workflow}">{workflow}</button><button type="button" data-token="{input_dir}">{input_dir}</button><button type="button" data-token="{output_dir}">{output_dir}</button><button type="button" data-token="{images}">{images}</button><button type="button" data-token="{videos}">{videos}</button><button type="button" data-token="{audios}">{audios}</button><button type="button" data-token="{prompt}">{prompt}</button>
+            <label class="field hidden" id="minimax-start-wrap">
+              <span>Cắt video tham chiếu từ giây <small>(tuỳ chọn)</small></span>
+              <input id="minimax-start" type="number" min="0" step="0.1" value="0" />
+            </label>
+            <label class="field">
+              <span>Độ phân giải render</span>
+              <select id="minimax-ratio">
+                <optgroup label="Video dọc · % số pixel">
+                  <option value="576x768">576 × 768 · 43% · Nhanh nhất cho test / draft (3:4)</option>
+                  <option value="640x1152">640 × 1152 · 71% · Cân bằng tốc độ và chất lượng</option>
+                  <option value="768x1024">768 × 1024 · 76% · Chất lượng cao, tỷ lệ 3:4</option>
+                  <option value="768x1344" selected>768 × 1344 · 100% · Chất lượng native tối đa cho video dọc</option>
+                </optgroup>
+                <option value="1344x768">16:9 (Ngang · 1344×768)</option>
+                <option value="768x768">1:1 (Vuông · 768×768)</option>
+                <option value="">Theo ảnh gốc</option>
+              </select>
+            </label>
+            <label class="aigc-option minimax-guide-option hidden" id="minimax-guide-wrap">
+              <input type="checkbox" id="minimax-guide-first" />
+              <span><strong>Ghim Frame 0 (--guide-first)</strong><small>Chỉ bật nếu &lt;Picture 1&gt; là khung hình mở
+                  đầu, tắt nếu &lt;Picture 1&gt; là Character Sheet.</small></span>
+            </label>
+            <label class="aigc-option minimax-realism-option" id="minimax-realism-wrap">
+              <input type="checkbox" id="minimax-realism-lora" />
+              <span><strong>Realism People LoRA (0.8 · r34l1sm)</strong><small>Tăng chi tiết da, ánh sáng thật và giảm
+                  mặt nhựa (fal/MiniMax-H3-Realism-People-LoRA).</small></span>
+            </label>
+            <label class="field">
+              <span>Auto-upscale sau khi tạo (RelayVSR X2)</span>
+              <select id="minimax-upscale-preset">
+                <option value="none" selected>Tắt (Giữ video gốc H3)</option>
+                <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot (ComfyUI · khuyên dùng L4)</option>
+                <option value="relayvsr_x2_original">RelayVSR X2 · Original BF16 (LightX2V)</option>
+              </select>
+            </label>
+            <label class="field hidden" id="minimax-upscale-edge-wrap">
+              <span>Độ phân giải sau auto-upscale</span>
+              <select id="minimax-upscale-short-edge">
+                <option value="0" selected>Native 2x gốc (768×1344 → 1536×2688)</option>
+                <option value="1080">1080p Full HD (Lanczos · 1080×1920)</option>
+              </select>
+            </label>
+            <div class="minimax-options hidden" id="codecopsd-options">
+              <label class="field">
+                <span>Kích thước ảnh tham chiếu</span>
+                <select id="codecopsd-picture-size">
+                  <option value="adjusted" selected>Adjusted (CodecOPSD · 1024–2048px)</option>
+                  <option value="official">Official setting (Theo diện tích output)</option>
+                  <option value="exact">Exact input size (Giữ kích thước ảnh gốc)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Kích thước video tham chiếu</span>
+                <select id="codecopsd-video-size">
+                  <option value="adjusted" selected>Adjusted (CodecOPSD · Theo tier output)</option>
+                  <option value="official">Official setting (768p chuẩn ComfyUI)</option>
+                  <option value="exact">Exact input size (Giữ kích thước video gốc)</option>
+                </select>
+              </label>
+              <label class="aigc-option">
+                <input type="checkbox" id="codecopsd-pruning" checked />
+                <span><strong>CodecOPSD Token Pruning + LoRA</strong><small>Cắt token dư ở video/ảnh tham chiếu và nạp
+                    LoRA thích nghi.</small></span>
+              </label>
+              <label class="aigc-option">
+                <input type="checkbox" id="codecopsd-sol-attn" checked />
+                <span><strong>Sol-Attn Sparse Attention</strong><small>Tăng tốc DiT trên L4 bằng sparse attention (chỉ tắt
+                    khi muốn đối chiếu dense).</small></span>
+              </label>
+              <label class="aigc-option">
+                <input type="checkbox" id="codecopsd-keep-audio" checked />
+                <span><strong>Giữ âm thanh gốc từ &lt;Video 1&gt;</strong><small>Nối soundtrack gốc vào VLM/DiT và ghép
+                    lại đúng audio gốc vào MP4 đầu ra (khi có video tham chiếu).</small></span>
+              </label>
             </div>
-            <label class="field prompt-field hidden"><span>Prompt <small>(tuỳ chọn)</small></span><textarea name="prompt" rows="3" placeholder="Mô tả kết quả ní muốn model tạo…"></textarea></label>
-            <label class="aigc-option"><input name="cleanAigc" type="checkbox" value="true" /><span><strong>Xoá watermark AIGC sau khi chạy</strong><small>Chạy Wan 2.1 (10 steps, strength 0.45) + làm sạch audio và lưới pixel trên các MP4 output.</small></span></label>
-          </section>
+          </div>
+          <div class="minimax-options hidden" id="swap-options">
+            <label class="field">
+              <span>Thời lượng đoạn swap</span>
+              <select id="swap-duration">
+                <option value="5" selected>5 giây (~5.17s · 124f)</option>
+                <option value="7">7 giây (~7.29s · 175f)</option>
+                <option value="8">8 giây (~8.00s · 192f)</option>
+                <option value="10">10 giây (~10.12s · 243f)</option>
+                <option value="12">12 giây (~12.25s · 294f)</option>
+                <option value="15">15 giây (~15.08s · 362f)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Bắt đầu từ giây</span>
+              <input id="swap-start" type="number" min="0" step="0.1" value="0" />
+            </label>
+            <label class="field">
+              <span>Độ phân giải render</span>
+              <select id="swap-ratio">
+                <option value="" selected>Theo video gốc (giữ nguyên tỷ lệ)</option>
+                <optgroup label="Video dọc · % số pixel">
+                  <option value="640x1152">640 × 1152 · 71% · Cân bằng tốc độ và chất lượng</option>
+                  <option value="768x1024">768 × 1024 · 76% · Chất lượng cao, tỷ lệ 3:4</option>
+                  <option value="768x1344">768 × 1344 · 100% · Chất lượng native tối đa cho video dọc</option>
+                </optgroup>
+                <option value="544x960">9:16 (Dọc · 544×960)</option>
+                <option value="576x768">3:4 (Dọc · 576×768)</option>
+                <option value="960x544">16:9 (Ngang · 960×544)</option>
+                <option value="704x704">1:1 (Vuông · 704×704)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Đồ vật cầm tay cần giữ <small>(tuỳ chọn)</small></span>
+              <input id="swap-prop" name="prop" type="text" placeholder="vd: two stacks of pink-red banknotes"
+                disabled />
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="seedvr2-options">
+            <label class="field">
+              <span>Model SeedVR2</span>
+              <select id="seedvr2-model">
+                <option value="seedvr2_7b_int8_convrot.safetensors" selected>7B INT8 ConvRot (Khuyên dùng L4/G4 · 7.76
+                  GiB)</option>
+                <option value="seedvr2_7b_sharp_int8_convrot.safetensors">7B Sharp INT8 ConvRot (Nét cao · 7.76 GiB)
+                </option>
+                <option value="seedvr2_7b_fp8_e4m3fn.safetensors">7B FP8 E4M3FN (CUDA cũ / A100 · 7.68 GiB)</option>
+                <option value="seedvr2_3b_int8_convrot.safetensors">3B INT8 ConvRot (Nhẹ, nhanh · 3.22 GiB)</option>
+                <option value="seedvr2_7b_fp16.safetensors">7B FP16 (15.35 GiB · ưu tiên G4 / 48GB+)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Cạnh ngắn mục tiêu</span>
+              <select id="seedvr2-short-edge">
+                <option value="1080" selected>1080p (Full HD)</option>
+                <option value="720">720p (HD)</option>
+                <option value="1440">1440p (2K)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Chỉnh màu</span>
+              <select id="seedvr2-color">
+                <option value="lab" selected>LAB (Giữ màu gốc tự nhiên)</option>
+                <option value="wavelet">Wavelet (Giữ chi tiết nét)</option>
+                <option value="adain">AdaIN (Nhanh)</option>
+                <option value="none">Tắt</option>
+              </select>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="flashvsr-options">
+            <label class="field">
+              <span>Chế độ FlashVSR v1.1</span>
+              <select id="flashvsr-mode">
+                <option value="tiny-long" selected>Tiny Long (Low VRAM · Khuyên dùng L4)</option>
+                <option value="tiny">Tiny (Nhanh cho clip ngắn)</option>
+                <option value="full">Full (Wan2.1 VAE · Nặng VRAM)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Scale nội bộ</span>
+              <select id="flashvsr-scale">
+                <option value="4" selected>4x (Chất lượng tốt nhất)</option>
+                <option value="2">2x (Nhanh &amp; nhẹ nhất)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Độ phân giải xuất</span>
+              <select id="flashvsr-short-edge">
+                <option value="1080" selected>1080p (Full HD)</option>
+                <option value="0">Giữ nguyên kích thước 2x / 4x</option>
+                <option value="720">720p (HD)</option>
+                <option value="1440">1440p (2K)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Chỉnh màu (Color Fix)</span>
+              <select id="flashvsr-color-fix">
+                <option value="true" selected>Bật (Giữ màu gốc)</option>
+                <option value="false">Tắt</option>
+              </select>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="relayvsr-options">
+            <label class="field">
+              <span>Độ phân giải xuất</span>
+              <select id="relayvsr-short-edge">
+                <option value="0" selected>Native 2x gốc (khuyên dùng · 768×1344 → 1536×2688)</option>
+                <option value="1080">1080p Full HD (Lanczos · 1080×1920)</option>
+                <option value="1440">1440p 2K (Lanczos)</option>
+              </select>
+            </label>
+            <label class="field" id="relayvsr-detail-wrap">
+              <span>Chi tiết VSRDecode (ComfyUI INT8)</span>
+              <select id="relayvsr-detail">
+                <option value="1.0" selected>1.0 (Mặc định chính thức)</option>
+                <option value="0.85">0.85 (Dịu nhẹ hơn)</option>
+                <option value="0.7">0.70 (Giảm chi tiết thêm)</option>
+              </select>
+            </label>
+            <label class="field hidden" id="relayvsr-offload-wrap">
+              <span>Chính sách VRAM (Original BF16 LightX2V)</span>
+              <select id="relayvsr-offload">
+                <option value="auto" selected>Auto (Ưu tiên Full GPU · tự Block Offload nếu thiếu VRAM)</option>
+                <option value="off">Full GPU (relayvsr_x2.json)</option>
+                <option value="block">Block Offload (relayvsr_x2_block_offload.json)</option>
+              </select>
+            </label>
+            <label class="aigc-option">
+              <input type="checkbox" id="relayvsr-preserve-native" />
+              <span><strong>Giữ thêm file Native 2x gốc</strong><small>Lưu riêng bản 2x khi có resize xuống 1080p/1440p.</small></span>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="rtx-vsr-options">
+            <label class="field">
+              <span>Chất lượng RTX VSR</span>
+              <select id="rtx-vsr-quality">
+                <option value="ultra" selected>Ultra (như workflow mẫu)</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Độ phân giải xuất</span>
+              <select id="rtx-vsr-size">
+                <option value="short-edge" selected>Cạnh ngắn 1080 px · Giữ tỷ lệ gốc</option>
+                <option value="portrait">1072×1920 · Crop giữa như workflow mẫu</option>
+                <option value="2x">Gấp đôi kích thước · Giữ tỷ lệ gốc</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Làm nét sau upscale</span>
+              <select id="rtx-vsr-sharpen">
+                <option value="off" selected>Tắt</option>
+                <option value="light">Nhẹ</option>
+              </select>
+            </label>
+          </div>
+          <label class="field"><span>Remote workspace</span><input name="remoteBase" value="/workspace/gpu-jobs"
+              required /></label>
+          <label class="field command-field" id="model-command-field">
+            <span>Command</span>
+            <textarea name="command" rows="5" spellcheck="false"
+              required>if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --output-dir {output_dir}</textarea>
+          </label>
+          <div class="tokens" aria-label="Available placeholders">
+            <button type="button" data-token="{runner}">{runner}</button><button type="button"
+              data-token="{workflow}">{workflow}</button><button type="button"
+              data-token="{input_dir}">{input_dir}</button><button type="button"
+              data-token="{output_dir}">{output_dir}</button><button type="button"
+              data-token="{images}">{images}</button><button type="button"
+              data-token="{videos}">{videos}</button><button type="button"
+              data-token="{audios}">{audios}</button><button type="button" data-token="{prompt}">{prompt}</button>
+          </div>
+          <label class="field prompt-field hidden"><span>Prompt <small>(tuỳ chọn)</small></span><textarea name="prompt"
+              rows="3" placeholder="Mô tả kết quả ní muốn model tạo…"></textarea></label>
+        </section>
 
-          <button class="button primary run-button" type="submit"><span>Run on cloud GPU</span><i></i></button>
-          <p class="privacy-note">App không đọc private key; native OpenSSH tự dùng key file hoặc ssh-agent của máy.</p>
+        <button class="button primary run-button" type="submit"><span>Run on cloud GPU</span><i></i></button>
+        <p class="privacy-note">App không đọc private key; native OpenSSH tự dùng key file hoặc ssh-agent của máy.</p>
+      </div>
+
+      <aside class="console-panel">
+        <div class="console-head">
+          <div><span class="status-dot idle" id="status-dot"></span><strong id="status-label">Chưa chạy</strong></div>
+          <div class="console-actions">
+            <button type="button" class="cancel-job hidden" id="cancel-job">Huỷ job</button>
+            <span class="job-id" id="job-id">NO JOB</span>
+          </div>
         </div>
+        <div class="progress-meta">
+          <span id="progress-stage">Chờ chạy</span>
+          <span id="progress-eta">—</span>
+        </div>
+        <div class="progress-track"><span id="progress-bar"></span></div>
+        <div class="console" id="console" aria-live="polite">
+          <p class="empty-console">Log từ cloud GPU sẽ xuất hiện ở đây.</p>
+        </div>
+        <div class="outputs" id="outputs">
+          <div class="outputs-head"><strong>Local outputs</strong><span id="output-count">0 files</span></div>
+          <div id="output-list" class="output-list">
+            <p>Chưa có kết quả.</p>
+          </div>
+        </div>
+      </aside>
+    </form>
+  </main>
 
-        <aside class="console-panel">
-          <div class="console-head">
-            <div><span class="status-dot idle" id="status-dot"></span><strong id="status-label">Chưa chạy</strong></div>
-            <div class="console-actions">
-              <button type="button" class="cancel-job hidden" id="cancel-job">Huỷ job</button>
-              <span class="job-id" id="job-id">NO JOB</span>
-            </div>
-          </div>
-          <div class="progress-meta">
-            <span id="progress-stage">Chờ chạy</span>
-            <span id="progress-eta">—</span>
-          </div>
-          <div class="progress-track"><span id="progress-bar"></span></div>
-          <div class="console" id="console" aria-live="polite"><p class="empty-console">Log từ cloud GPU sẽ xuất hiện ở đây.</p></div>
-          <div class="outputs" id="outputs">
-            <div class="outputs-head"><strong>Local outputs</strong><span id="output-count">0 files</span></div>
-            <div id="output-list" class="output-list"><p>Chưa có kết quả.</p></div>
-          </div>
-        </aside>
-      </form>
-    </main>
+  <script src="/app.js" type="module"></script>
+</body>
 
-    <script src="/app.js" type="module"></script>
-  </body>
 </html>

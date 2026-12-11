@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import random
 import shutil
@@ -114,11 +115,14 @@ def build_flashvsr_api_prompt(
     tile_overlap=48,
     color_fix=True,
     sage_enabled=True,
+    precision="bf16",
     seed=1,
     has_audio=True,
 ):
     if mode not in FLASHVSR_MODE_LABELS:
         raise ValueError(f"FlashVSR mode không hợp lệ: {mode}")
+    if precision not in ("bf16", "fp16"):
+        raise ValueError(f"FlashVSR precision không hợp lệ: {precision}")
     factor = 4 if int(scale) >= 4 else 2
     target_w, target_h, needs_resize = compute_target_dimensions(
         src_width,
@@ -143,7 +147,7 @@ def build_flashvsr_api_prompt(
         "unload_model": False,
         "sageattention": "enable" if sage_enabled else "disable",
         "device": "auto",
-        "precision": "bf16",
+        "precision": precision,
         "seed": safe_seed,
     }
     if has_audio:
@@ -204,6 +208,144 @@ def build_flashvsr_api_prompt(
     return graph
 
 
+detect_system_ram_gib = installer.detect_system_ram_gib
+
+
+def select_flashvsr_runtime_profile(
+    cuda_info,
+    *,
+    sage_ready,
+    tile_size=384,
+    tile_overlap=48,
+    precision="auto",
+):
+    """Select GPU-specific FlashVSR settings (T4/low-VRAM vs L4/high-VRAM)."""
+    cap_raw = cuda_info.get("capability") or [0, 0]
+    capability = (int(cap_raw[0]), int(cap_raw[1])) if len(cap_raw) >= 2 else (0, 0)
+    vram_gib = float(cuda_info.get("vram_gib") or 0.0)
+    is_t4_or_low_vram = (capability != (0, 0) and capability < (8, 0)) or (0 < vram_gib < 20.0)
+
+    if is_t4_or_low_vram:
+        resolved_precision = "fp16" if precision == "auto" else precision
+        use_sage = False if (capability != (0, 0) and capability < (8, 0)) else bool(sage_ready)
+        safe_tile_size = min(int(tile_size), 256)
+        safe_tile_overlap = min(int(tile_overlap), 32, max(0, (safe_tile_size // 2) - 1))
+        disable_dynamic_vram = True
+        profile_name = "t4_low_vram"
+    else:
+        resolved_precision = "bf16" if precision == "auto" else precision
+        use_sage = bool(sage_ready)
+        safe_tile_size = int(tile_size)
+        safe_tile_overlap = min(int(tile_overlap), max(0, (safe_tile_size // 2) - 1))
+        disable_dynamic_vram = False
+        profile_name = "l4_or_high_vram"
+
+    return {
+        "profile": profile_name,
+        "is_low_vram": is_t4_or_low_vram,
+        "capability": list(capability),
+        "vram_gib": vram_gib,
+        "precision": resolved_precision,
+        "sageattention": use_sage,
+        "tile_size": safe_tile_size,
+        "tile_overlap": safe_tile_overlap,
+        "disable_dynamic_vram": disable_dynamic_vram,
+    }
+
+
+def select_safe_flashvsr_scale(
+    src_width,
+    src_height,
+    frame_count,
+    *,
+    requested_scale=4,
+    short_edge=1080,
+    ram_gib=0.0,
+    is_low_vram=False,
+):
+    """Downgrade 4x to 2x when AILab_FlashVSR float32 tile buffers would OOM host RAM or are redundant on T4."""
+    if int(requested_scale) < 4:
+        return 2, None
+
+    # Patched AILab_FlashVSR._tile allocates float16 canvas (6 B/px) + 1-ch float16 weights (2 B/px) = 8 B/px/frame.
+    aligned_frames = max(int(frame_count or 0), MIN_FLASHVSR_FRAMES) + 8
+    tile_ram_gib = aligned_frames * (src_width * 4) * (src_height * 4) * 8 / (1024 ** 3)
+    estimated_total_ram_gib = tile_ram_gib + 8.0
+    src_short = min(src_width, src_height)
+
+    if ram_gib > 0 and estimated_total_ram_gib > ram_gib * 0.85:
+        return 2, (
+            f"4x cần ~{tile_ram_gib:.1f} GiB RAM cho buffer tile (máy có {ram_gib:.1f} GiB RAM); "
+            "tự chuyển sang 2x để tránh OOM"
+        )
+    if is_low_vram and short_edge and int(short_edge) > 0 and src_short * 2 >= int(short_edge):
+        return 2, (
+            f"GPU VRAM thấp và 2x ({src_width * 2}×{src_height * 2}) đã đạt >= {int(short_edge)}p; "
+            "tự dùng 2x cho nhanh và nhẹ"
+        )
+    return 4, None
+
+
+def patch_flashvsr_node(node_dir):
+    """Patch ComfyUI-FlashVSR for non-Ampere SageAttention gating and low-RAM float16 tile blending."""
+    dit_path = node_dir / "FlashVSR" / "models" / "wan_video_dit.py"
+    if dit_path.is_file():
+        text = dit_path.read_text(encoding="utf-8")
+        updated = text
+        old_block = "    from sageattention import sageattn\n    SAGE_ATTN_AVAILABLE = True"
+        new_block = (
+            "    if os.environ.get(\"FLASHVSR_DISABLE_SAGE\") == \"1\":\n"
+            "        raise ModuleNotFoundError(\"disabled by FLASHVSR_DISABLE_SAGE\")\n"
+            "    from sageattention import sageattn\n"
+            "    SAGE_ATTN_AVAILABLE = True"
+        )
+        if "FLASHVSR_DISABLE_SAGE" not in updated:
+            if "import os\n" not in updated:
+                updated = "import os\n" + updated
+            if old_block in updated:
+                updated = updated.replace(old_block, new_block, 1)
+        if "    elif SAGE_ATTN_AVAILABLE:\n" in updated:
+            updated = updated.replace(
+                "    elif SAGE_ATTN_AVAILABLE:\n",
+                "    elif enable_sageattention and SAGE_ATTN_AVAILABLE:\n",
+                1,
+            )
+        if updated != text:
+            dit_path.write_text(updated, encoding="utf-8")
+
+    node_py = node_dir / "AILab_FlashVSR.py"
+    if node_py.is_file():
+        node_text = node_py.read_text(encoding="utf-8")
+        node_updated = node_text
+        replacements = (
+            (
+                "    canvas = torch.zeros((nf, oh, ow, C), dtype=torch.float32)\n"
+                "    weights = torch.zeros_like(canvas)",
+                "    canvas = torch.zeros((nf, oh, ow, C), dtype=torch.float16)\n"
+                "    weights = torch.zeros((nf, oh, ow, 1), dtype=torch.float16)",
+            ),
+            (
+                "            canvas[:, oy1:oy2, ox1:ox2, :] += tres * mask\n"
+                "            weights[:, oy1:oy2, ox1:ox2, :] += mask",
+                "            canvas[:, oy1:oy2, ox1:ox2, :] += (tres * mask).to(torch.float16)\n"
+                "            weights[:, oy1:oy2, ox1:ox2, :] += mask.to(torch.float16)",
+            ),
+            (
+                "    weights[weights == 0] = 1.0\n"
+                "    return canvas / weights",
+                "    weights[weights == 0] = 1.0\n"
+                "    canvas.div_(weights)\n"
+                "    del weights\n"
+                "    return canvas",
+            ),
+        )
+        for old_snippet, new_snippet in replacements:
+            if old_snippet in node_updated:
+                node_updated = node_updated.replace(old_snippet, new_snippet, 1)
+        if node_updated != node_text:
+            node_py.write_text(node_updated, encoding="utf-8")
+
+
 def ensure_flashvsr_node(comfyui):
     node_dir = comfyui / "custom_nodes" / "ComfyUI-FlashVSR"
     if not (node_dir / "AILab_FlashVSR.py").is_file():
@@ -211,6 +353,8 @@ def ensure_flashvsr_node(comfyui):
             shutil.rmtree(node_dir)
         node_dir.parent.mkdir(parents=True, exist_ok=True)
         installer.run(["git", "clone", "--depth", "1", FLASHVSR_NODE_REPO, str(node_dir)])
+
+    patch_flashvsr_node(node_dir)
 
     marker = node_dir / ".flashvsr-deps-ok"
     if not marker.is_file():
@@ -275,6 +419,7 @@ def parse_args():
     parser.add_argument("--mode", choices=list(FLASHVSR_MODE_LABELS), default="tiny-long")
     parser.add_argument("--scale", type=int, choices=[2, 4], default=4)
     parser.add_argument("--short-edge", type=int, default=1080)
+    parser.add_argument("--precision", choices=["auto", "bf16", "fp16"], default="auto")
     parser.add_argument("--tile-size", type=int, default=384)
     parser.add_argument("--tile-overlap", type=int, default=48)
     parser.add_argument("--no-tiling", action="store_true")
@@ -311,11 +456,27 @@ def main():
     with installer.record_stage(timings, "setup"):
         summary = ensure_flashvsr_comfyui(comfyui, output_dir, timings)
 
-    sage_enabled = bool(summary.get("sageattention", True))
-    vram_gib = float(summary["cuda_info"].get("vram_gib") or 0.0)
+    ram_gib = detect_system_ram_gib()
+    profile = select_flashvsr_runtime_profile(
+        summary["cuda_info"],
+        sage_ready=bool(summary.get("sageattention", False)),
+        tile_size=args.tile_size,
+        tile_overlap=args.tile_overlap,
+        precision=args.precision,
+    )
+    sage_enabled = profile["sageattention"]
+    vram_gib = profile["vram_gib"]
     seed = args.seed if args.seed >= 1 else random.SystemRandom().randint(1, 2**31 - 1)
     color_fix = not args.no_color_fix
     enable_tiling = not args.no_tiling
+
+    print(
+        f"Profile FlashVSR: {profile['profile']} · GPU={summary['cuda_info'].get('gpu_name') or 'unknown'} "
+        f"(cap={profile['capability']}, VRAM={vram_gib:.1f} GiB, RAM={ram_gib:.1f} GiB) · "
+        f"precision={profile['precision']} · sage={sage_enabled} · tile={profile['tile_size']}/{profile['tile_overlap']} · "
+        f"dynamic_vram={not profile['disable_dynamic_vram']}",
+        flush=True,
+    )
 
     job_tag = output_dir.parent.name.replace("/", "_")
     comfy_input_root = comfyui / "input"
@@ -330,20 +491,38 @@ def main():
     video_reports = []
 
     try:
-        attn_label = "SageAttention + expandable CUDA" if sage_enabled else "PyTorch SDPA + expandable CUDA"
-        emit_progress(46, f"Khởi động ComfyUI ({attn_label})")
+        attn_label = "SageAttention" if sage_enabled else "PyTorch SDPA"
+        vram_label = "static VRAM" if profile["disable_dynamic_vram"] else "DynamicVRAM"
+        emit_progress(46, f"Khởi động ComfyUI ({attn_label} · {profile['precision']} · {vram_label})")
         with installer.record_stage(timings, "comfyui_start"):
             process, log_file = h3.start_comfyui(
-                comfyui, port, comfy_log, vram_gib=vram_gib, use_sage_attention=sage_enabled
+                comfyui,
+                port,
+                comfy_log,
+                vram_gib=vram_gib,
+                use_sage_attention=sage_enabled,
+                disable_dynamic_vram=profile["disable_dynamic_vram"],
+                extra_env=None if sage_enabled else {"FLASHVSR_DISABLE_SAGE": "1"},
             )
 
         total_videos = len(input_paths)
         with installer.record_stage(timings, "upscale"):
             for idx, (src_path, info) in enumerate(zip(input_paths, video_infos), 1):
+                effective_scale, scale_note = select_safe_flashvsr_scale(
+                    info["width"],
+                    info["height"],
+                    info["frame_count"],
+                    requested_scale=args.scale,
+                    short_edge=args.short_edge,
+                    ram_gib=ram_gib,
+                    is_low_vram=profile["is_low_vram"],
+                )
+                if scale_note:
+                    print(f"[{idx}/{total_videos}] {scale_note}", flush=True)
                 target_w, target_h, _ = compute_target_dimensions(
                     info["width"],
                     info["height"],
-                    scale=args.scale,
+                    scale=effective_scale,
                     short_edge=args.short_edge,
                 )
                 input_name = f"gpu-cloud-runner-{job_tag}-fvsr{idx}{src_path.suffix.lower() or '.mp4'}"
@@ -358,13 +537,14 @@ def main():
                     src_width=info["width"],
                     src_height=info["height"],
                     mode=args.mode,
-                    scale=args.scale,
+                    scale=effective_scale,
                     short_edge=args.short_edge,
                     enable_tiling=enable_tiling,
-                    tile_size=args.tile_size,
-                    tile_overlap=args.tile_overlap,
+                    tile_size=profile["tile_size"],
+                    tile_overlap=profile["tile_overlap"],
                     color_fix=color_fix,
                     sage_enabled=sage_enabled,
+                    precision=profile["precision"],
                     seed=seed,
                     has_audio=info["has_audio"],
                 )
@@ -376,12 +556,12 @@ def main():
                 base_pct = 50 + round(((idx - 1) / max(1, total_videos)) * 42)
                 emit_progress(base_pct, f"FlashVSR ({idx}/{total_videos}): {src_path.name} → {target_w}×{target_h}")
                 print(
-                    f"[{idx}/{total_videos}] FlashVSR {args.mode} · {args.scale}x · {src_path.name} "
+                    f"[{idx}/{total_videos}] FlashVSR {args.mode} · {effective_scale}x ({profile['precision']}) · {src_path.name} "
                     f"({info['width']}×{info['height']} → {target_w}×{target_h}, audio={info['has_audio']})",
                     flush=True,
                 )
                 try:
-                    h3.run_api_prompt(port, api_prompt, steps=1)
+                    h3.run_api_prompt(port, api_prompt, steps=1, process=process)
                 except Exception as error:
                     if log_file is not None:
                         log_file.flush()
@@ -403,6 +583,7 @@ def main():
                     video_reports.append({
                         "source": src_path.name,
                         "output": dest_name,
+                        "scale": effective_scale,
                         "src_size": [info["width"], info["height"]],
                         "target_size": [target_w, target_h],
                         "audio_preserved": info["has_audio"],
@@ -411,11 +592,14 @@ def main():
 
         report = {
             "mode": args.mode,
+            "profile": profile,
+            "ram_gib": ram_gib,
             "scale": args.scale,
             "short_edge": args.short_edge,
             "enable_tiling": enable_tiling,
             "color_fix": color_fix,
             "sageattention": sage_enabled,
+            "precision": profile["precision"],
             "seed": seed,
             "cuda_info": summary["cuda_info"],
             "models": summary["models"],

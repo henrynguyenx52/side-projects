@@ -177,4 +177,4 @@ print("Đã lưu:", out, [i.name for i in items])
 
 *(Nhớ đổi `ARCHIVE_PATH` ở Step 2 khớp với tên file bạn vừa lưu, hoặc giữ tên cố định theo `py_tag` + loại GPU.)*
 
-2. Sau khi `gpu-cloud-runner` tải xong MP4 về thư mục `outputs/<job-id>/` trên máy Mac, vào menu Colab bấm **Runtime → Disconnect and delete runtime** để dừng trừ Compute Units ngay lập tức.
+2. Sau khi `gpu-cloud-runner` tải xong MP4 về thư mục `outputs/<dd-mm-yyyy>/<job-id>/` trên máy Mac, vào menu Colab bấm **Runtime → Disconnect and delete runtime** để dừng trừ Compute Units ngay lập tức.

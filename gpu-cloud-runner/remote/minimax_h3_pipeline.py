@@ -36,12 +36,23 @@ DEFAULT_DURATION_SECONDS = 7.0
 DEFAULT_STANDARD_STEPS = 20
 DEFAULT_FL2V_TURBO_STEPS = 8
 DEFAULT_REF2V_TURBO_STEPS = 4
+DEFAULT_REF2V_TURBO_8STEP_STEPS = 8
+DEFAULT_CODECOPSD_STEPS = 6
 DEFAULT_TURBO_STEPS = DEFAULT_FL2V_TURBO_STEPS
+DEFAULT_SHIFT_VIDEO = 12.0
+DEFAULT_SHIFT_AUDIO = 3.0
+CODECOPSD_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+CODECOPSD_SIZE_MODE_MAP = {
+    "adjusted": "Adjusted (CodecOPSD)",
+    "official": "Official setting",
+    "exact": "Exact input size",
+}
 
 
 def normalize_ref_prompt(prompt):
-    """Convert Toonflow `{{ref N}}` / `{{video N}}` / `{{audio N}}` placeholders into MiniMax H3 tags."""
+    """Convert Toonflow `{{ref N}}` / `image N` / `{{video N}}` / `{{audio N}}` into MiniMax H3 tags."""
     text = re.sub(r"\{\{ref\s+(\d+)\}\}", r"<Picture \1>", prompt)
+    text = re.sub(r"(?<!<)\bimage\s*#?\s*([1-9])\b(?!>)", r"<Picture \1>", text, flags=re.IGNORECASE)
     text = re.sub(r"\{\{video\s+(\d+)\}\}", r"<Video \1>", text)
     return re.sub(r"\{\{audio\s+(\d+)\}\}", r"<Audio \1>", text)
 
@@ -155,8 +166,12 @@ def read_image_size(path):
     raise RuntimeError(f"Không đọc được kích thước ảnh: {path}")
 
 
-def resolve_dimensions(width, height, first_image_path=None, ratio=""):
+def resolve_dimensions(width, height, first_image_path=None, ratio="", strict_multiple=False):
     if width > 0 and height > 0:
+        if strict_multiple and (width % CANVAS_MULTIPLE != 0 or height % CANVAS_MULTIPLE != 0):
+            raise ValueError(
+                f"Kích thước {width}x{height} phải là bội số của {CANVAS_MULTIPLE} (không tự đổi kích thước)"
+            )
         return (
             max(CANVAS_MULTIPLE, round(width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
             max(CANVAS_MULTIPLE, round(height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
@@ -168,6 +183,277 @@ def resolve_dimensions(width, height, first_image_path=None, ratio=""):
         src_w, src_h = read_image_size(first_image_path)
         return adapt_canvas(src_w, src_h)
     return 768, 1344
+
+
+def _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names):
+    refs = list(ref_image_names or [])
+    if len(refs) > 9:
+        raise ValueError("MiniMax H3 Ref2VA nhận tối đa 9 ảnh tham chiếu")
+    video_refs = list(ref_video_names or [])
+    if len(video_refs) > 3:
+        raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 video tham chiếu")
+    audio_refs = list(ref_audio_names or [])
+    if len(audio_refs) > 3:
+        raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 audio tham chiếu")
+    return refs, video_refs, audio_refs
+
+
+def build_codecopsd_extra_api_prompt(
+    *,
+    precision,
+    prompt,
+    width,
+    height,
+    length,
+    steps=DEFAULT_CODECOPSD_STEPS,
+    seed,
+    output_prefix,
+    realism_strength=0.0,
+    ref_image_names=None,
+    ref_video_names=None,
+    ref_audio_names=None,
+    codecopsd_enabled=True,
+    sol_attn=True,
+    codec_pruning="default",
+    drop_rate=66,
+    vlm_drop=True,
+    picture_size="adjusted",
+    video_size="adjusted",
+    vlm_precision="bf16",
+    sage_attention=True,
+    gpu_video_encode=True,
+    generate_audio=True,
+    keep_video_audio=False,
+    guide_first=False,
+):
+    """Build ComfyUI API graph matching official CodecOPSD Extra Accelerated (ref2va_extra_acceleration.json)."""
+    if guide_first:
+        raise ValueError("CodecOPSD Extra Accelerated không hỗ trợ --guide-first (MiniMaxH3AddGuide)")
+    if int(steps) != DEFAULT_CODECOPSD_STEPS:
+        raise ValueError(
+            f"CodecOPSD Extra Accelerated (Pika H3 Flex) yêu cầu đúng {DEFAULT_CODECOPSD_STEPS} steps khớp ManualSigmas, nhận {steps}"
+        )
+    if width % CANVAS_MULTIPLE != 0 or height % CANVAS_MULTIPLE != 0 or width <= 0 or height <= 0:
+        raise ValueError(f"Kích thước {width}x{height} phải > 0 và là bội số của {CANVAS_MULTIPLE}")
+    if picture_size not in CODECOPSD_SIZE_MODE_MAP:
+        raise ValueError(f"picture_size không hợp lệ: {picture_size}")
+    if video_size not in CODECOPSD_SIZE_MODE_MAP:
+        raise ValueError(f"video_size không hợp lệ: {video_size}")
+    if codec_pruning not in ("default", "priority", "threshold", "off"):
+        raise ValueError(f"codec_pruning không hợp lệ: {codec_pruning}")
+    if vlm_precision not in ("bf16", "fp32"):
+        raise ValueError(f"vlm_precision không hợp lệ: {vlm_precision}")
+
+    profile = installer.PRECISION_PROFILES[precision]
+    refs, video_refs, audio_refs = _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names)
+    if keep_video_audio and not video_refs:
+        raise ValueError("--keep-video-audio yêu cầu ít nhất 1 video tham chiếu (--videos)")
+    effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
+
+    graph = {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": profile["ref2va"],
+                "weight_dtype": "default",
+            },
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": installer.TEXT_ENCODER_NAME,
+                "type": "minimax",
+                "device": "default",
+            },
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.TAEH3_NAME},
+        },
+        "4": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.AUDIO_VAE_NAME},
+        },
+        "42": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.SOL_VIDEO_VAE_NAME},
+        },
+        "5": {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": ["1", 0],
+                "lora_name": installer.PIKA_H3_FLEX_LORA_NAME,
+                "strength_model": 1.0,
+            },
+        },
+    }
+
+    model_node = "5"
+    if float(realism_strength or 0.0) > 0.0:
+        graph["19"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_node, 0],
+                "lora_name": installer.REALISM_LORA_NAME,
+                "strength_model": float(realism_strength),
+            },
+        }
+        model_node = "19"
+
+    if sol_attn:
+        graph["40"] = {
+            "class_type": "BlockSparseAttention",
+            "inputs": {
+                "model": [model_node, 0],
+                "selection": "sol-attn",
+                "selection.tau": 1.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "0, 1",
+                "min_tokens": 12288,
+                "extra_tokens": 0,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        }
+        model_node = "40"
+
+    if codecopsd_enabled:
+        graph["41"] = {
+            "class_type": "CodecOPSDLoRA",
+            "inputs": {
+                "model": [model_node, 0],
+                "lora_name": installer.CODECOPSD_LORA_NAME,
+                "strength": 1.0,
+                "sage_attention": bool(sage_attention),
+            },
+        }
+        model_node = "41"
+
+    effective_pruning = codec_pruning if codecopsd_enabled else "off"
+    r2v_inputs = {
+        "clip": ["2", 0],
+        "vae": ["3", 0],
+        "audio_vae": ["4", 0],
+        "prompt": normalize_ref_prompt(effective_prompt),
+        "width": int(width),
+        "height": int(height),
+        "length": int(length),
+        "codec_pruning": effective_pruning,
+        "drop_rate": int(drop_rate),
+        "vlm_drop": bool(vlm_drop and codecopsd_enabled and effective_pruning != "off"),
+        "picture_size": CODECOPSD_SIZE_MODE_MAP[picture_size],
+        "video_size": CODECOPSD_SIZE_MODE_MAP[video_size],
+        "vlm_precision": vlm_precision,
+    }
+    for idx, image_name in enumerate(refs):
+        node_id = str(20 + idx)
+        graph[node_id] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": image_name},
+        }
+        r2v_inputs[f"ref_images.ref_image_{idx}"] = [node_id, 0]
+    for idx, video_name in enumerate(video_refs):
+        node_id = str(60 + idx)
+        graph[node_id] = {
+            "class_type": "LoadVideo",
+            "inputs": {"file": video_name},
+        }
+        r2v_inputs[f"ref_videos.ref_video_{idx}"] = [node_id, 0]
+        if keep_video_audio:
+            comp_id = str(65 + idx)
+            graph[comp_id] = {
+                "class_type": "GetVideoComponents",
+                "inputs": {"video": [node_id, 0]},
+            }
+            r2v_inputs[f"ref_video_audios.ref_video_audio_{idx}"] = [comp_id, 1]
+    for idx, audio_name in enumerate(audio_refs):
+        node_id = str(30 + idx)
+        graph[node_id] = {
+            "class_type": "LoadAudio",
+            "inputs": {"audio": audio_name},
+        }
+        r2v_inputs[f"ref_audios.ref_audio_{idx}"] = [node_id, 0]
+
+    graph["8"] = {
+        "class_type": "CodecOPSDRef2VAEncode",
+        "inputs": r2v_inputs,
+    }
+    graph["9"] = {
+        "class_type": "RandomNoise",
+        "inputs": {"noise_seed": int(seed)},
+    }
+    graph["10"] = {
+        "class_type": "BasicGuider",
+        "inputs": {
+            "model": [model_node, 0],
+            "conditioning": ["8", 0],
+        },
+    }
+    graph["11"] = {
+        "class_type": "KSamplerSelect",
+        "inputs": {"sampler_name": "lcm"},
+    }
+    graph["12"] = {
+        "class_type": "ManualSigmas",
+        "inputs": {"sigmas": CODECOPSD_SIGMAS},
+    }
+    graph["13"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "inputs": {
+            "noise": ["9", 0],
+            "guider": ["10", 0],
+            "sampler": ["11", 0],
+            "sigmas": ["12", 0],
+            "latent_image": ["8", 1],
+        },
+    }
+    graph["14"] = {
+        "class_type": "VAEDecode",
+        "inputs": {
+            "samples": ["13", 0],
+            "vae": ["42", 0],
+        },
+    }
+    create_inputs = {
+        "images": ["14", 0],
+        "fps": int(FPS),
+    }
+    if keep_video_audio and video_refs:
+        create_inputs["audio"] = ["65", 1]
+    elif generate_audio:
+        graph["15"] = {
+            "class_type": "VAEDecodeAudio",
+            "inputs": {
+                "samples": ["13", 0],
+                "vae": ["4", 0],
+            },
+        }
+        create_inputs["audio"] = ["15", 0]
+    graph["16"] = {
+        "class_type": "CreateVideo",
+        "inputs": create_inputs,
+    }
+    if gpu_video_encode:
+        graph["17"] = {
+            "class_type": "FastSaveVideoCodecOPSD",
+            "inputs": {
+                "video": ["16", 0],
+                "filename_prefix": output_prefix,
+                "encoder": "auto",
+            },
+        }
+    else:
+        graph["17"] = {
+            "class_type": "SaveVideo",
+            "inputs": {
+                "video": ["16", 0],
+                "filename_prefix": output_prefix,
+                "format": "mp4",
+                "codec": "h264",
+            },
+        }
+    return graph
 
 
 def build_api_prompt(
@@ -182,7 +468,10 @@ def build_api_prompt(
     output_prefix,
     task="fl2va",
     turbo=False,
+    turbo_lora_name=None,
     realism_strength=0.0,
+    shift_video=DEFAULT_SHIFT_VIDEO,
+    shift_audio=DEFAULT_SHIFT_AUDIO,
     first_frame_name=None,
     last_frame_name=None,
     ref_image_names=None,
@@ -190,11 +479,55 @@ def build_api_prompt(
     ref_audio_names=None,
     ref_size="max",
     guide_first=False,
+    codecopsd_extra=False,
+    codecopsd_enabled=True,
+    sol_attn=True,
+    codec_pruning="default",
+    drop_rate=66,
+    vlm_drop=True,
+    picture_size="adjusted",
+    video_size="adjusted",
+    vlm_precision="bf16",
+    sage_attention=True,
+    gpu_video_encode=True,
+    generate_audio=True,
+    keep_video_audio=False,
 ):
     if task not in ("fl2va", "ref2va"):
         raise ValueError(f"Task không hợp lệ: {task}")
+    if codecopsd_extra:
+        if task != "ref2va":
+            raise ValueError("CodecOPSD Extra Accelerated chỉ hỗ trợ task ref2va")
+        return build_codecopsd_extra_api_prompt(
+            precision=precision,
+            prompt=prompt,
+            width=width,
+            height=height,
+            length=length,
+            steps=steps,
+            seed=seed,
+            output_prefix=output_prefix,
+            realism_strength=realism_strength,
+            ref_image_names=ref_image_names,
+            ref_video_names=ref_video_names,
+            ref_audio_names=ref_audio_names,
+            codecopsd_enabled=codecopsd_enabled,
+            sol_attn=sol_attn,
+            codec_pruning=codec_pruning,
+            drop_rate=drop_rate,
+            vlm_drop=vlm_drop,
+            picture_size=picture_size,
+            video_size=video_size,
+            vlm_precision=vlm_precision,
+            sage_attention=sage_attention,
+            gpu_video_encode=gpu_video_encode,
+            generate_audio=generate_audio,
+            keep_video_audio=keep_video_audio,
+            guide_first=guide_first,
+        )
     profile = installer.PRECISION_PROFILES[precision]
-    lora_name = installer.TURBO_LORA_FL2V_NAME if task == "fl2va" else installer.TURBO_LORA_REF2V_NAME
+    default_lora = installer.TURBO_LORA_FL2V_NAME if task == "fl2va" else installer.TURBO_LORA_REF2V_NAME
+    lora_name = turbo_lora_name or default_lora
     effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
     graph = {
         "1": {
@@ -244,6 +577,17 @@ def build_api_prompt(
         }
         model_node = "19"
 
+    if float(shift_video or 0.0) > 0.0 or float(shift_audio or 0.0) > 0.0:
+        graph["50"] = {
+            "class_type": "MiniMaxH3SigmaShift",
+            "inputs": {
+                "model": [model_node, 0],
+                "shift_video": float(shift_video),
+                "shift_audio": float(shift_audio),
+            },
+        }
+        model_node = "50"
+
     conditioning_node = ["8", 0]
     if task == "fl2va":
         h3_inputs = {
@@ -272,15 +616,7 @@ def build_api_prompt(
             "inputs": h3_inputs,
         }
     else:
-        refs = list(ref_image_names or [])
-        if len(refs) > 9:
-            raise ValueError("MiniMax H3 Ref2VA nhận tối đa 9 ảnh tham chiếu")
-        video_refs = list(ref_video_names or [])
-        if len(video_refs) > 3:
-            raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 video tham chiếu")
-        audio_refs = list(ref_audio_names or [])
-        if len(audio_refs) > 3:
-            raise ValueError("MiniMax H3 Ref2VA nhận tối đa 3 audio tham chiếu")
+        refs, video_refs, audio_refs = _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names)
         r2v_inputs = {
             "clip": ["2", 0],
             "vae": ["3", 0],
@@ -401,28 +737,48 @@ def build_api_prompt(
     return graph
 
 
-def build_comfyui_command(comfyui, port, *, vram_gib=0.0, use_sage_attention=True):
+def build_comfyui_command(
+    comfyui,
+    port,
+    *,
+    vram_gib=0.0,
+    use_sage_attention=True,
+    disable_dynamic_vram=False,
+    cache_none=False,
+    disable_pinned_memory=True,
+):
     command = [
         sys.executable,
         str(Path(comfyui) / "main.py"),
         "--listen", "127.0.0.1",
         "--port", str(port),
-        "--disable-pinned-memory",
         "--mmap-torch-files",
     ]
+    if disable_pinned_memory:
+        command.append("--disable-pinned-memory")
     if use_sage_attention:
         command.append("--use-sage-attention")
+    if disable_dynamic_vram:
+        command.append("--disable-dynamic-vram")
+    if cache_none:
+        command.append("--cache-none")
     # Keep headroom on 24 GiB GPUs when offloading between Qwen3-VL-32B, DiT, and Dual VAE.
     if 0 < vram_gib <= 25.0:
         command += ["--reserve-vram", "1.5"]
     return command
 
 
-def build_comfyui_env():
+def build_comfyui_env(extra_env=None):
     env = os.environ.copy()
     alloc_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
     if "expandable_segments" not in alloc_conf:
         env["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(filter(None, [alloc_conf, "expandable_segments:True"]))
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(value)
     return env
 
 
@@ -453,14 +809,32 @@ def get_history(port, prompt_id):
         return None
 
 
-def start_comfyui(comfyui, port, log_path, vram_gib=0.0, use_sage_attention=True):
+def start_comfyui(
+    comfyui,
+    port,
+    log_path,
+    vram_gib=0.0,
+    use_sage_attention=True,
+    disable_dynamic_vram=False,
+    cache_none=False,
+    disable_pinned_memory=True,
+    extra_env=None,
+):
     log_file = log_path.open("w", encoding="utf-8")
-    command = build_comfyui_command(comfyui, port, vram_gib=vram_gib, use_sage_attention=use_sage_attention)
+    command = build_comfyui_command(
+        comfyui,
+        port,
+        vram_gib=vram_gib,
+        use_sage_attention=use_sage_attention,
+        disable_dynamic_vram=disable_dynamic_vram,
+        cache_none=cache_none,
+        disable_pinned_memory=disable_pinned_memory,
+    )
     print("Khởi động ComfyUI:", " ".join(command), flush=True)
     process = subprocess.Popen(
         command,
         cwd=comfyui,
-        env=build_comfyui_env(),
+        env=build_comfyui_env(extra_env=extra_env),
         stdout=log_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -514,11 +888,20 @@ def queue_prompt(port, api_prompt, client_id):
     return prompt_id
 
 
-def wait_via_history(port, prompt_id, timeout=3600):
+def wait_via_history(port, prompt_id, timeout=3600, process=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not server_ready(port):
-            raise RuntimeError("ComfyUI server bị ngắt trong lúc render")
+            exit_code = None
+            if process is not None:
+                exit_code = process.poll()
+                if exit_code is None:
+                    try:
+                        exit_code = process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        exit_code = process.poll()
+            suffix = f" (exit={exit_code})" if exit_code is not None else ""
+            raise RuntimeError(f"ComfyUI server bị ngắt trong lúc render{suffix}")
         history = get_history(port, prompt_id)
         if history:
             status = history.get("status", {})
@@ -597,7 +980,7 @@ def _run_with_aiohttp_ws(port, api_prompt, client_id, steps, timeout, prompt_id_
     return asyncio.run(_runner())
 
 
-def run_api_prompt(port, api_prompt, steps, timeout=3600):
+def run_api_prompt(port, api_prompt, steps, timeout=3600, process=None):
     client_id = uuid.uuid4().hex
     prompt_id_ref = [None]
     try:
@@ -613,9 +996,68 @@ def run_api_prompt(port, api_prompt, steps, timeout=3600):
         else:
             print(f"WebSocket ngắt ({error}); chuyển sang polling /history/{prompt_id}", flush=True)
         emit_progress(55, "MiniMax H3 · Đang render trên GPU (polling)")
-        wait_via_history(port, prompt_id, timeout=timeout)
+        wait_via_history(port, prompt_id, timeout=timeout, process=process)
         emit_progress(92, "MiniMax H3 · Hoàn tất encode video")
         return prompt_id
+
+
+def parse_codecopsd_stage_logs(comfy_log):
+    """Extract [CodecOPSD] JSON stage metrics from comfyui.log for benchmark reporting."""
+    path = Path(comfy_log)
+    if not path.is_file():
+        return {}
+    records = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        marker = "[CodecOPSD] "
+        idx = line.find(marker)
+        if idx < 0:
+            continue
+        payload = line[idx + len(marker):].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            records.append(json.loads(payload))
+        except json.JSONDecodeError:
+            continue
+    if not records:
+        return {}
+    dit_calls = [r for r in records if r.get("stage") == "dit_call"]
+    summary = {"events": records}
+    if dit_calls:
+        summary["dit_calls"] = len(dit_calls)
+        summary["dit_total_s"] = round(sum(float(r.get("s") or 0.0) for r in dit_calls), 4)
+        summary["dit_avg_step_s"] = round(summary["dit_total_s"] / len(dit_calls), 4)
+        if dit_calls[0].get("tokens") is not None:
+            summary["tokens_kept"] = dit_calls[0]["tokens"]
+        if dit_calls[0].get("tokens_full") is not None:
+            summary["tokens_full"] = dit_calls[0]["tokens_full"]
+    for rec in records:
+        stage = rec.get("stage")
+        if stage in ("encode", "vlm", "gaze", "save", "lora"):
+            summary[stage] = rec
+    return summary
+
+
+def trim_ref_video(source_video, dest_video, *, start_seconds, duration_seconds):
+    """Trim a reference video from start_seconds for duration_seconds at 24 fps CFR."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{float(start_seconds):.6f}",
+        "-t", f"{float(duration_seconds):.6f}",
+        "-i", str(source_video),
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-vf", f"fps={FPS},setsar=1",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "12",
+        "-pix_fmt", "yuv420p",
+        "-r", str(FPS),
+        "-c:a", "aac",
+        "-b:a", "192k",
+        str(dest_video),
+    ]
+    subprocess.run(cmd, check=True)
 
 
 def find_outputs(comfyui, relative_output_dir):
@@ -634,11 +1076,28 @@ def parse_args():
     parser.add_argument("--images", nargs="*", default=[])
     parser.add_argument("--videos", nargs="*", default=[])
     parser.add_argument("--audios", nargs="*", default=[])
+    parser.add_argument("--start", type=float, default=0.0)
     parser.add_argument("--prompt", default="")
     parser.add_argument("--duration", type=float, default=DEFAULT_DURATION_SECONDS)
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--turbo", action="store_true")
+    parser.add_argument("--turbo-8step", action="store_true")
+    parser.add_argument("--codecopsd-extra", action="store_true")
+    parser.add_argument("--no-codecopsd", action="store_true")
+    parser.add_argument("--no-sol-attn", action="store_true")
+    parser.add_argument("--codec-pruning", choices=["default", "priority", "threshold", "off"], default="default")
+    parser.add_argument("--drop-rate", type=int, default=66)
+    parser.add_argument("--no-vlm-drop", action="store_true")
+    parser.add_argument("--picture-size", choices=["adjusted", "official", "exact"], default="adjusted")
+    parser.add_argument("--video-size", choices=["adjusted", "official", "exact"], default="adjusted")
+    parser.add_argument("--vlm-precision", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--no-gpu-encode", action="store_true")
+    parser.add_argument("--no-audio", action="store_true")
+    parser.add_argument("--keep-video-audio", action="store_true")
+    parser.add_argument("--pinned-memory", action="store_true")
     parser.add_argument("--realism-lora", type=float, default=0.0)
+    parser.add_argument("--shift-video", type=float, default=DEFAULT_SHIFT_VIDEO)
+    parser.add_argument("--shift-audio", type=float, default=DEFAULT_SHIFT_AUDIO)
     parser.add_argument("--precision", choices=["auto", "int8", "fp8"], default="auto")
     parser.add_argument("--ref-size", choices=["max", "match"], default="max")
     parser.add_argument("--guide-first", action="store_true")
@@ -647,6 +1106,9 @@ def parse_args():
     parser.add_argument("--height", type=int, default=0)
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--port", type=int, default=8190)
+    parser.add_argument("--upscale-preset", choices=["none", "relayvsr_x2_int8_convrot", "relayvsr_x2_original"], default="none")
+    parser.add_argument("--upscale-short-edge", type=int, default=0)
+    parser.add_argument("--upscale-preserve-native", action="store_true")
     return parser.parse_args()
 
 
@@ -695,9 +1157,31 @@ def main():
             "with synchronized natural room ambience."
         )
 
+    start_seconds = max(0.0, float(args.start or 0.0))
+    if start_seconds > 0.0 and not video_paths:
+        raise RuntimeError("--start chỉ dùng khi có video tham chiếu (--videos)")
+    if args.keep_video_audio and not video_paths:
+        raise RuntimeError("--keep-video-audio chỉ dùng khi có video tham chiếu (--videos)")
+
     realism_strength = float(args.realism_lora or 0.0)
     if not 0.0 <= realism_strength <= 2.0:
         raise RuntimeError("--realism-lora phải nằm trong khoảng 0.0–2.0")
+    shift_video = float(args.shift_video)
+    shift_audio = float(args.shift_audio)
+    if shift_video < 0.0 or shift_audio < 0.0:
+        raise RuntimeError("--shift-video và --shift-audio phải >= 0")
+
+    codecopsd_extra = bool(args.codecopsd_extra)
+    if codecopsd_extra and args.task != "ref2va":
+        raise RuntimeError("--codecopsd-extra chỉ hỗ trợ --task ref2va")
+    if codecopsd_extra and (args.turbo or args.turbo_8step):
+        raise RuntimeError("Không kết hợp --codecopsd-extra (Pika H3 Flex) với --turbo hoặc --turbo-8step")
+    if codecopsd_extra and args.guide_first:
+        raise RuntimeError("CodecOPSD Extra Accelerated không hỗ trợ --guide-first (MiniMaxH3AddGuide)")
+
+    use_turbo = bool(args.turbo or args.turbo_8step) and not codecopsd_extra
+    use_ref2v_8step = bool(args.turbo_8step and args.task == "ref2va")
+    turbo_steps_hint = 8 if use_ref2v_8step else None
 
     timings = {}
     with installer.record_stage(timings, "setup"):
@@ -705,8 +1189,10 @@ def main():
             comfyui,
             output_dir,
             precision=args.precision,
-            include_turbo=args.turbo,
+            include_turbo=use_turbo,
             include_realism=realism_strength > 0.0,
+            turbo_steps=turbo_steps_hint,
+            include_codecopsd=codecopsd_extra,
             task=args.task,
             timings=timings,
         )
@@ -719,10 +1205,19 @@ def main():
         args.height,
         image_paths[0] if image_paths else None,
         ratio=args.ratio,
+        strict_multiple=codecopsd_extra,
     )
     length = duration_to_frame_count(args.duration)
-    default_turbo_steps = DEFAULT_FL2V_TURBO_STEPS if args.task == "fl2va" else DEFAULT_REF2V_TURBO_STEPS
-    steps = args.steps if args.steps > 0 else (default_turbo_steps if args.turbo else DEFAULT_STANDARD_STEPS)
+    if codecopsd_extra:
+        default_steps = DEFAULT_CODECOPSD_STEPS
+    elif args.task == "fl2va":
+        default_steps = DEFAULT_FL2V_TURBO_STEPS if use_turbo else DEFAULT_STANDARD_STEPS
+    elif use_ref2v_8step:
+        default_steps = DEFAULT_REF2V_TURBO_8STEP_STEPS if use_turbo else DEFAULT_STANDARD_STEPS
+    else:
+        default_steps = DEFAULT_REF2V_TURBO_STEPS if use_turbo else DEFAULT_STANDARD_STEPS
+    steps = args.steps if args.steps > 0 else default_steps
+    turbo_lora_name = installer.TURBO_LORA_REF2V_8STEP_NAME if use_ref2v_8step else None
     seed = args.seed if args.seed >= 0 else random.SystemRandom().randint(1, 2**53 - 1)
 
     job_tag = output_dir.parent.name.replace("/", "_")
@@ -752,8 +1247,17 @@ def main():
             copied_inputs.append(target)
             ref_image_names.append(target.name)
         for idx, path in enumerate(video_paths):
-            target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}{path.suffix.lower() or '.mp4'}"
-            shutil.copy2(path, target)
+            if start_seconds > 0.0:
+                target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}.mp4"
+                trim_ref_video(
+                    path,
+                    target,
+                    start_seconds=start_seconds,
+                    duration_seconds=length / FPS,
+                )
+            else:
+                target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}{path.suffix.lower() or '.mp4'}"
+                shutil.copy2(path, target)
             copied_inputs.append(target)
             ref_video_names.append(target.name)
         for idx, path in enumerate(audio_paths):
@@ -763,7 +1267,7 @@ def main():
             ref_audio_names.append(target.name)
 
     relative_output = Path("gpu-cloud-runner") / job_tag
-    mode_tag = "TURBO" if args.turbo else "STD"
+    mode_tag = "CODECOPSD_EXTRA" if codecopsd_extra else ("TURBO" if use_turbo else "STD")
     task_tag = args.task.upper()
     api_prompt = build_api_prompt(
         precision=precision,
@@ -775,8 +1279,11 @@ def main():
         seed=seed,
         output_prefix=(relative_output / f"MINIMAX_H3_{task_tag}_{mode_tag}").as_posix(),
         task=args.task,
-        turbo=args.turbo,
+        turbo=use_turbo,
+        turbo_lora_name=turbo_lora_name,
         realism_strength=realism_strength,
+        shift_video=shift_video,
+        shift_audio=shift_audio,
         first_frame_name=first_frame_name,
         last_frame_name=last_frame_name,
         ref_image_names=ref_image_names,
@@ -784,15 +1291,36 @@ def main():
         ref_audio_names=ref_audio_names,
         ref_size=args.ref_size,
         guide_first=args.guide_first,
+        codecopsd_extra=codecopsd_extra,
+        codecopsd_enabled=not args.no_codecopsd,
+        sol_attn=not args.no_sol_attn,
+        codec_pruning=args.codec_pruning,
+        drop_rate=args.drop_rate,
+        vlm_drop=not args.no_vlm_drop,
+        picture_size=args.picture_size,
+        video_size=args.video_size,
+        vlm_precision=args.vlm_precision,
+        sage_attention=sage_enabled,
+        gpu_video_encode=not args.no_gpu_encode,
+        generate_audio=not args.no_audio,
+        keep_video_audio=bool(args.keep_video_audio),
     )
     prompt_dump = output_dir / "minimax-h3-api-prompt.json"
     prompt_dump.write_text(json.dumps(api_prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    ref_desc = (
-        f"refs={len(ref_image_names)} ({args.ref_size}{', guide-first' if args.guide_first else ''}), "
-        f"videos={len(ref_video_names)}, audios={len(ref_audio_names)}"
-        if args.task == "ref2va"
-        else f"first={first_frame_name or '-'} · last={last_frame_name or '-'}"
-    )
+    if codecopsd_extra:
+        ref_desc = (
+            f"refs={len(ref_image_names)} (pic={args.picture_size}, vid={args.video_size}, "
+            f"codecopsd={'off' if args.no_codecopsd else args.codec_pruning}, "
+            f"sol_attn={'off' if args.no_sol_attn else 'on'}), "
+            f"videos={len(ref_video_names)}, audios={len(ref_audio_names)}"
+        )
+    else:
+        ref_desc = (
+            f"refs={len(ref_image_names)} ({args.ref_size}{', guide-first' if args.guide_first else ''}), "
+            f"videos={len(ref_video_names)}, audios={len(ref_audio_names)}"
+            if args.task == "ref2va"
+            else f"first={first_frame_name or '-'} · last={last_frame_name or '-'}"
+        )
     realism_desc = f"realism={realism_strength:.2f}" if realism_strength > 0 else "realism=off"
     print(
         f"MiniMax H3 {task_tag} {mode_tag} · {precision.upper()} · {width}x{height} · {length} frames ({length / FPS:.2f}s @ {FPS}fps) · "
@@ -809,7 +1337,12 @@ def main():
         emit_progress(46, f"Khởi động ComfyUI ({attn_label})")
         with installer.record_stage(timings, "comfyui_start"):
             process, log_file = start_comfyui(
-                comfyui, port, comfy_log, vram_gib=vram_gib, use_sage_attention=sage_enabled
+                comfyui,
+                port,
+                comfy_log,
+                vram_gib=vram_gib,
+                use_sage_attention=sage_enabled,
+                disable_pinned_memory=not args.pinned_memory,
             )
         try:
             with installer.record_stage(timings, "render"):
@@ -830,12 +1363,72 @@ def main():
                 outputs.append(destination.name)
                 print(f"Thu output: {destination.name} ({destination.stat().st_size / 2**20:.1f} MiB)", flush=True)
 
+        upscale_report = None
+        if args.upscale_preset != "none" and outputs:
+            import relayvsr_upscale_pipeline as relayvsr
+
+            emit_progress(86, f"Giải phóng VRAM MiniMax H3 trước khi upscale ({args.upscale_preset})")
+            relayvsr.release_comfyui_memory(port)
+            stop_comfyui(process, log_file)
+            process = None
+            log_file = None
+            for temp_path in copied_inputs:
+                temp_path.unlink(missing_ok=True)
+            copied_inputs.clear()
+            relayvsr.release_local_cuda_cache()
+            relayvsr.verify_available_vram(label=f"Auto-upscale {args.upscale_preset}")
+
+            stage_dir = output_dir / ".upscale_stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                upscale_argv = [
+                    "--preset",
+                    args.upscale_preset,
+                    "--comfyui",
+                    str(comfyui),
+                    "--inputs",
+                    *[str(output_dir / name) for name in outputs],
+                    "--output-dir",
+                    str(stage_dir),
+                    "--short-edge",
+                    str(int(args.upscale_short_edge or 0)),
+                    "--seed",
+                    str(seed),
+                    "--port",
+                    str(args.port),
+                ]
+                if args.upscale_preserve_native:
+                    upscale_argv.append("--preserve-native")
+                with installer.record_stage(timings, "auto_upscale"):
+                    upscale_report = relayvsr.main(upscale_argv)
+                for upscaled_name in upscale_report.get("outputs", []):
+                    src_up = stage_dir / upscaled_name
+                    if src_up.is_file():
+                        dest_up = output_dir / upscaled_name
+                        shutil.copy2(src_up, dest_up)
+                        outputs.append(dest_up.name)
+                for diag in ("comfyui.log", "relayvsr-api-prompt.json"):
+                    diag_src = stage_dir / diag
+                    if diag_src.is_file():
+                        shutil.copy2(diag_src, output_dir / f"upscale-{diag}")
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
         report = {
             "task": args.task,
+            "preset_mode": "codecopsd_extra" if codecopsd_extra else ("turbo" if use_turbo else "standard"),
             "precision": precision,
             "sageattention": sage_enabled,
             "turbo": args.turbo,
+            "codecopsd_extra": codecopsd_extra,
+            "codecopsd_enabled": bool(codecopsd_extra and not args.no_codecopsd),
+            "sol_attn": bool(codecopsd_extra and not args.no_sol_attn),
+            "picture_size": args.picture_size if codecopsd_extra else None,
+            "video_size": args.video_size if codecopsd_extra else None,
+            "codec_pruning": args.codec_pruning if codecopsd_extra else None,
             "realism_lora_strength": realism_strength,
+            "shift_video": shift_video,
+            "shift_audio": shift_audio,
             "width": width,
             "height": height,
             "length_frames": length,
@@ -846,10 +1439,14 @@ def main():
             "last_frame": image_paths[1].name if args.task == "fl2va" and len(image_paths) == 2 else None,
             "ref_images": [p.name for p in image_paths] if args.task == "ref2va" else [],
             "ref_videos": [p.name for p in video_paths] if args.task == "ref2va" else [],
+            "ref_video_start_seconds": start_seconds if args.task == "ref2va" and video_paths else 0.0,
             "ref_audios": [p.name for p in audio_paths] if args.task == "ref2va" else [],
             "guide_first": bool(args.guide_first) if args.task == "ref2va" else False,
+            "upscale_preset": args.upscale_preset,
+            "upscale_report": upscale_report,
             "outputs": outputs,
             "timings_seconds": timings,
+            "codecopsd_metrics": parse_codecopsd_stage_logs(comfy_log) if codecopsd_extra else {},
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         (output_dir / "run-report.json").write_text(

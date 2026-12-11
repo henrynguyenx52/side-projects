@@ -118,11 +118,25 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate build valid flags
     turbo: true,
     modelId: 'minimax-h3-ref2va-turbo',
   });
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-ref2va-turbo-8step'), {
+    preset: 'minimax_h3_ref2va_turbo_8step',
+    task: 'ref2va',
+    turbo: true,
+    turboSteps: 8,
+    modelId: 'minimax-h3-ref2va-turbo-8step',
+  });
   assert.deepEqual(normalizeVideoApiModel('minimax-h3-ref2va'), {
     preset: 'minimax_h3_ref2va',
     task: 'ref2va',
     turbo: false,
     modelId: 'minimax-h3-ref2va',
+  });
+  assert.deepEqual(normalizeVideoApiModel('minimax-h3-codecopsd-extra'), {
+    preset: 'minimax_h3_codecopsd_extra',
+    task: 'ref2va',
+    turbo: false,
+    codecopsdExtra: true,
+    modelId: 'minimax-h3-codecopsd-extra',
   });
   assert.throws(() => normalizeVideoApiModel('unknown-model'));
 
@@ -139,6 +153,16 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate build valid flags
     hasAudios: true,
   });
   assert.match(refCmd, /--task ref2va --images \{images\} --prompt \{prompt\} --duration 7 --turbo --precision int8 --ref-size max --guide-first --audios \{audios\} --ratio '9:16'/);
+  const ref8Cmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    duration: 7,
+    turbo: true,
+    turboSteps: 8,
+    precision: 'int8',
+    ratio: '9:16',
+    refSize: 'max',
+  });
+  assert.match(ref8Cmd, /--task ref2va --images \{images\} --prompt \{prompt\} --duration 7 --turbo-8step --precision int8 --ref-size max --ratio '9:16'/);
   assert.equal(
     expandCommand('--images {images} --audios {audios}', {
       inputDir: '/tmp/in',
@@ -268,6 +292,25 @@ test('planVideoOutputRenames formats single and multi-video outputs while preser
   });
   assert.match(withRefVideosAndAudios, /--videos \{videos\}/);
   assert.match(withRefVideosAndAudios, /--audios \{audios\}/);
+
+  const codecopsdCmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    duration: 7,
+    ratio: '9:16',
+    pictureSize: 'official',
+    videoSize: 'exact',
+    solAttn: false,
+    hasVideos: true,
+    startSeconds: 2.2,
+    keepVideoAudio: true,
+  });
+  assert.match(codecopsdCmd, /--task ref2va --images \{images\} --prompt \{prompt\} --duration 7 --codecopsd-extra --precision auto/);
+  assert.match(codecopsdCmd, /--no-sol-attn/);
+  assert.match(codecopsdCmd, /--picture-size official/);
+  assert.match(codecopsdCmd, /--video-size exact/);
+  assert.match(codecopsdCmd, /--videos \{videos\} --start 2\.2 --keep-video-audio/);
+  assert.doesNotMatch(codecopsdCmd, /--turbo/);
 });
 
 test('expandCommand expands {prop} and {videos} for character swap', () => {
@@ -287,4 +330,23 @@ test('expandCommand expands {prop} and {videos} for character swap', () => {
     expanded,
     "python '/tmp/minimax_h3_character_swap_pipeline.py' --images '/tmp/in/1.png' '/tmp/in/face.png' --video '/tmp/in/guide.mp4' --prompt 'Female in <Picture 1>' --prop 'two stacks of pink-red banknotes' --output-dir '/tmp/out'",
   );
+});
+
+test('buildMiniMaxH3CommandTemplate adds RelayVSR X2 auto-upscale flags when requested', () => {
+  const cmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    turbo: true,
+    turboSteps: 8,
+    upscalePreset: 'relayvsr_x2_int8_convrot',
+    upscaleShortEdge: 1080,
+    upscalePreserveNative: true,
+  });
+  assert.match(cmd, /--upscale-preset relayvsr_x2_int8_convrot --upscale-short-edge 1080 --upscale-preserve-native --output-dir/);
+
+  const originalNoResize = buildMiniMaxH3CommandTemplate({
+    task: 'fl2va',
+    upscalePreset: 'relayvsr_x2_original',
+  });
+  assert.match(originalNoResize, /--upscale-preset relayvsr_x2_original --output-dir/);
+  assert.doesNotMatch(originalNoResize, /--upscale-short-edge/);
 });

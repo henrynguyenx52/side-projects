@@ -167,8 +167,12 @@ const VIDEO_API_MODELS = {
   turbo: { preset: 'minimax_h3_fl2va_turbo', task: 'fl2va', turbo: true, modelId: 'minimax-h3-fl2va-turbo' },
   'minimax-h3-ref2va-turbo': { preset: 'minimax_h3_ref2va_turbo', task: 'ref2va', turbo: true, modelId: 'minimax-h3-ref2va-turbo' },
   minimax_h3_ref2va_turbo: { preset: 'minimax_h3_ref2va_turbo', task: 'ref2va', turbo: true, modelId: 'minimax-h3-ref2va-turbo' },
+  'minimax-h3-ref2va-turbo-8step': { preset: 'minimax_h3_ref2va_turbo_8step', task: 'ref2va', turbo: true, turboSteps: 8, modelId: 'minimax-h3-ref2va-turbo-8step' },
+  minimax_h3_ref2va_turbo_8step: { preset: 'minimax_h3_ref2va_turbo_8step', task: 'ref2va', turbo: true, turboSteps: 8, modelId: 'minimax-h3-ref2va-turbo-8step' },
   'minimax-h3-ref2va': { preset: 'minimax_h3_ref2va', task: 'ref2va', turbo: false, modelId: 'minimax-h3-ref2va' },
   minimax_h3_ref2va: { preset: 'minimax_h3_ref2va', task: 'ref2va', turbo: false, modelId: 'minimax-h3-ref2va' },
+  'minimax-h3-codecopsd-extra': { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
+  minimax_h3_codecopsd_extra: { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
 };
 
 export function normalizeVideoApiModel(modelId) {
@@ -176,7 +180,7 @@ export function normalizeVideoApiModel(modelId) {
   const matched = VIDEO_API_MODELS[raw];
   if (matched) return { ...matched };
   throw new Error(
-    `Model không được hỗ trợ: ${modelId}. Chọn minimax-h3-fl2va-turbo, minimax-h3-fl2va, minimax-h3-ref2va-turbo hoặc minimax-h3-ref2va`,
+    `Model không được hỗ trợ: ${modelId}. Chọn minimax-h3-fl2va-turbo, minimax-h3-fl2va, minimax-h3-ref2va-turbo, minimax-h3-ref2va-turbo-8step, minimax-h3-ref2va hoặc minimax-h3-codecopsd-extra`,
   );
 }
 
@@ -184,19 +188,38 @@ export function buildMiniMaxH3CommandTemplate({
   task = 'fl2va',
   duration = 7,
   turbo = true,
+  turboSteps = null,
+  codecopsdExtra = false,
+  codecopsdEnabled = true,
+  solAttn = true,
+  codecPruning = 'default',
+  dropRate = 66,
+  pictureSize = 'adjusted',
+  videoSize = 'adjusted',
+  vlmPrecision = 'bf16',
+  gpuVideoEncode = true,
+  generateAudio = true,
+  keepVideoAudio = false,
   precision = 'auto',
   ratio = '',
   refSize = 'max',
   guideFirst = false,
   hasVideos = false,
   hasAudios = false,
+  startSeconds = 0,
   realismLora = 0,
+  upscalePreset = 'none',
+  upscaleShortEdge = 0,
+  upscalePreserveNative = false,
 } = {}) {
   const numericDuration = Number(duration);
   if (!Number.isFinite(numericDuration) || numericDuration < 1 || numericDuration > 20) {
     throw new Error('duration phải nằm trong khoảng 1–20 giây');
   }
   const cleanTask = task === 'ref2va' ? 'ref2va' : 'fl2va';
+  if (codecopsdExtra && cleanTask !== 'ref2va') {
+    throw new Error('codecopsdExtra chỉ hỗ trợ task ref2va');
+  }
   const cleanPrecision = ['auto', 'int8', 'fp8'].includes(precision) ? precision : 'auto';
   const cleanRefSize = refSize === 'match' ? 'match' : 'max';
   const selector = 'PYTHON=""; for P in /venv/main/bin/python /opt/conda/bin/python python3; do if command -v "$P" >/dev/null 2>&1 && "$P" -c "import torch" 2>/dev/null; then PYTHON="$P"; break; fi; done; if [ -z "$PYTHON" ]; then if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; fi';
@@ -208,12 +231,48 @@ export function buildMiniMaxH3CommandTemplate({
     '--prompt {prompt}',
     `--duration ${numericDuration}`,
   ];
-  if (turbo) parts.push('--turbo');
+  if (codecopsdExtra) {
+    parts.push('--codecopsd-extra');
+  } else if (turbo) {
+    parts.push(cleanTask === 'ref2va' && Number(turboSteps) === 8 ? '--turbo-8step' : '--turbo');
+  }
   parts.push(`--precision ${cleanPrecision}`);
   if (cleanTask === 'ref2va') {
-    parts.push(`--ref-size ${cleanRefSize}`);
-    if (guideFirst) parts.push('--guide-first');
-    if (hasVideos) parts.push('--videos {videos}');
+    if (codecopsdExtra) {
+      if (!codecopsdEnabled) parts.push('--no-codecopsd');
+      if (!solAttn) parts.push('--no-sol-attn');
+      if (['default', 'priority', 'threshold', 'off'].includes(codecPruning) && codecPruning !== 'default') {
+        parts.push(`--codec-pruning ${codecPruning}`);
+      }
+      const numericDropRate = Number(dropRate);
+      if (Number.isFinite(numericDropRate) && numericDropRate !== 66) {
+        parts.push(`--drop-rate ${Math.max(0, Math.min(100, Math.round(numericDropRate)))}`);
+      }
+      if (['adjusted', 'official', 'exact'].includes(pictureSize) && pictureSize !== 'adjusted') {
+        parts.push(`--picture-size ${pictureSize}`);
+      }
+      if (['adjusted', 'official', 'exact'].includes(videoSize) && videoSize !== 'adjusted') {
+        parts.push(`--video-size ${videoSize}`);
+      }
+      if (['bf16', 'fp32'].includes(vlmPrecision) && vlmPrecision !== 'bf16') {
+        parts.push(`--vlm-precision ${vlmPrecision}`);
+      }
+      if (!gpuVideoEncode) parts.push('--no-gpu-encode');
+      if (!generateAudio) parts.push('--no-audio');
+    } else {
+      parts.push(`--ref-size ${cleanRefSize}`);
+      if (guideFirst) parts.push('--guide-first');
+    }
+    if (hasVideos) {
+      parts.push('--videos {videos}');
+      const numericStart = Number(startSeconds || 0);
+      if (Number.isFinite(numericStart) && numericStart > 0) {
+        parts.push(`--start ${numericStart}`);
+      }
+      if (codecopsdExtra && keepVideoAudio) {
+        parts.push('--keep-video-audio');
+      }
+    }
     if (hasAudios) parts.push('--audios {audios}');
   }
   if (/^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(String(ratio || '').trim())) {
@@ -222,6 +281,14 @@ export function buildMiniMaxH3CommandTemplate({
   const numericRealism = Number(realismLora || 0);
   if (Number.isFinite(numericRealism) && numericRealism > 0) {
     parts.push(`--realism-lora ${numericRealism}`);
+  }
+  if (['relayvsr_x2_int8_convrot', 'relayvsr_x2_original'].includes(upscalePreset)) {
+    parts.push(`--upscale-preset ${upscalePreset}`);
+    const numericShortEdge = Number(upscaleShortEdge || 0);
+    if (Number.isFinite(numericShortEdge) && numericShortEdge > 0) {
+      parts.push(`--upscale-short-edge ${Math.round(numericShortEdge)}`);
+    }
+    if (upscalePreserveNative) parts.push('--upscale-preserve-native');
   }
   parts.push('--output-dir {output_dir}');
   return `${selector}; ${parts.join(' ')}`;

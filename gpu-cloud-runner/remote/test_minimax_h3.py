@@ -50,8 +50,20 @@ class MiniMaxH3InstallerTest(unittest.TestCase):
 
     def test_install_sageattention_falls_back_gracefully_without_wheel_or_nvcc(self):
         with patch.object(INSTALLER, "sageattention_ready", return_value=False), patch.object(
+            INSTALLER, "detect_cuda_capability", return_value=None
+        ), patch.object(
             INSTALLER, "sage_wheel_name", side_effect=RuntimeError("no wheel")
         ), patch.object(INSTALLER, "find_nvcc", return_value=None):
+            self.assertFalse(INSTALLER.install_sageattention("python3"))
+
+    def test_install_sageattention_skips_build_on_pre_ampere_gpu_such_as_t4(self):
+        with patch.object(INSTALLER, "sageattention_ready", return_value=False), patch.object(
+            INSTALLER, "detect_cuda_capability", return_value=(7, 5)
+        ), patch.object(
+            INSTALLER, "sage_wheel_name", side_effect=AssertionError("should skip wheel lookup on sm_75")
+        ), patch.object(
+            INSTALLER, "find_nvcc", side_effect=AssertionError("should skip nvcc build on sm_75")
+        ):
             self.assertFalse(INSTALLER.install_sageattention("python3"))
 
     def test_build_download_command_uses_aria2_multi_connection_and_curl_fallback(self):
@@ -108,8 +120,14 @@ class MiniMaxH3InstallerTest(unittest.TestCase):
         ref_specs = INSTALLER.build_model_specs("int8", include_turbo=True, task="ref2va")
         self.assertIn("minimax_h3_ref2va_pruned_int8_convrot.safetensors", ref_specs)
         self.assertIn(INSTALLER.TURBO_LORA_REF2V_NAME, ref_specs)
+        self.assertNotIn(INSTALLER.TURBO_LORA_REF2V_8STEP_NAME, ref_specs)
         self.assertNotIn("minimax_h3_fl2va_pruned_int8_convrot.safetensors", ref_specs)
         self.assertEqual(len(ref_specs), 5)
+
+        ref_8step_specs = INSTALLER.build_model_specs("int8", include_turbo=True, task="ref2va", turbo_steps=8)
+        self.assertIn(INSTALLER.TURBO_LORA_REF2V_8STEP_NAME, ref_8step_specs)
+        self.assertNotIn(INSTALLER.TURBO_LORA_REF2V_NAME, ref_8step_specs)
+        self.assertEqual(len(ref_8step_specs), 5)
 
         all_specs = INSTALLER.build_model_specs("fp8", include_turbo=True, task="all")
         self.assertIn("minimax_h3_fl2va_pruned_fp8_scaled.safetensors", all_specs)
@@ -319,7 +337,12 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertNotIn("6", t2va)
         self.assertNotIn("first_frame", t2va["8"]["inputs"])
         self.assertEqual(t2va["1"]["inputs"]["unet_name"], "minimax_h3_fl2va_pruned_fp8_scaled.safetensors")
-        self.assertEqual(t2va["10"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(t2va["50"]["class_type"], "MiniMaxH3SigmaShift")
+        self.assertEqual(t2va["50"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(t2va["50"]["inputs"]["shift_video"], 12.0)
+        self.assertEqual(t2va["50"]["inputs"]["shift_audio"], 3.0)
+        self.assertEqual(t2va["10"]["inputs"]["model"], ["50", 0])
+        self.assertEqual(t2va["12"]["inputs"]["model"], ["50", 0])
 
         fl2va_turbo = PIPELINE.build_api_prompt(
             precision="int8",
@@ -338,12 +361,18 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertEqual(fl2va_turbo["5"]["class_type"], "LoraLoaderModelOnly")
         self.assertEqual(fl2va_turbo["8"]["inputs"]["first_frame"], ["6", 0])
         self.assertEqual(fl2va_turbo["8"]["inputs"]["last_frame"], ["7", 0])
-        self.assertEqual(fl2va_turbo["10"]["inputs"]["model"], ["5", 0])
+        self.assertEqual(fl2va_turbo["50"]["inputs"]["model"], ["5", 0])
+        self.assertEqual(fl2va_turbo["10"]["inputs"]["model"], ["50", 0])
         self.assertEqual(fl2va_turbo["12"]["inputs"]["steps"], 8)
         self.assertEqual(fl2va_turbo["17"]["class_type"], "SaveVideo")
 
     def test_builds_ref2va_prompt_with_picture_tags_guide_and_ratio(self):
         self.assertEqual(PIPELINE.normalize_ref_prompt("{{ref 1}} looks at {{ref 2}}"), "<Picture 1> looks at <Picture 2>")
+        self.assertEqual(
+            PIPELINE.normalize_ref_prompt("Reference: image 1 = body, Image #2 = face, keep 100% consistent"),
+            "Reference: <Picture 1> = body, <Picture 2> = face, keep 100% consistent",
+        )
+        self.assertEqual(PIPELINE.normalize_ref_prompt("image_1.png and image 12 stay"), "image_1.png and image 12 stay")
         self.assertEqual(PIPELINE.ratio_to_size("9:16"), (768, 1344))
         self.assertEqual(PIPELINE.ratio_to_size("16:9"), (1344, 768))
 
@@ -387,6 +416,33 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertEqual(ref_turbo["18"]["inputs"]["frame_idx"], 0)
         self.assertEqual(ref_turbo["10"]["inputs"]["conditioning"], ["18", 0])
         self.assertEqual(ref_turbo["12"]["inputs"]["steps"], 4)
+
+        ref_turbo_8step = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="<Picture 1> walks smoothly",
+            width=768,
+            height=1344,
+            length=124,
+            steps=8,
+            seed=9,
+            output_prefix="out/r2v_8",
+            task="ref2va",
+            turbo=True,
+            turbo_lora_name=INSTALLER.TURBO_LORA_REF2V_8STEP_NAME,
+            ref_image_names=["char.png"],
+        )
+        self.assertEqual(ref_turbo_8step["5"]["inputs"]["lora_name"], INSTALLER.TURBO_LORA_REF2V_8STEP_NAME)
+        self.assertEqual(ref_turbo_8step["12"]["inputs"]["steps"], 8)
+        with patch.object(sys, "argv", [
+            "minimax_h3_pipeline.py",
+            "--comfyui", "/workspace/ComfyUI",
+            "--task", "ref2va",
+            "--turbo-8step",
+            "--output-dir", "/tmp/out",
+        ]):
+            parsed_8step = PIPELINE.parse_args()
+        self.assertTrue(parsed_8step.turbo_8step)
+        self.assertFalse(parsed_8step.turbo)
         with self.assertRaisesRegex(ValueError, "tối đa 3 audio"):
             PIPELINE.build_api_prompt(
                 precision="int8",
@@ -408,11 +464,16 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertIn("--disable-pinned-memory", cmd)
         self.assertIn("--mmap-torch-files", cmd)
         self.assertIn("--reserve-vram", cmd)
-        high_vram_cmd = PIPELINE.build_comfyui_command("/workspace/ComfyUI", 8190, vram_gib=48.0, use_sage_attention=False)
+        high_vram_cmd = PIPELINE.build_comfyui_command(
+            "/workspace/ComfyUI", 8190, vram_gib=48.0, use_sage_attention=False, disable_dynamic_vram=True, cache_none=True
+        )
         self.assertNotIn("--use-sage-attention", high_vram_cmd)
         self.assertNotIn("--reserve-vram", high_vram_cmd)
-        env = PIPELINE.build_comfyui_env()
+        self.assertIn("--disable-dynamic-vram", high_vram_cmd)
+        self.assertIn("--cache-none", high_vram_cmd)
+        env = PIPELINE.build_comfyui_env({"FLASHVSR_DISABLE_SAGE": "1"})
         self.assertIn("expandable_segments:True", env["PYTORCH_CUDA_ALLOC_CONF"])
+        self.assertEqual(env["FLASHVSR_DISABLE_SAGE"], "1")
 
     def test_parse_args_accepts_zero_images_before_prompt(self):
         argv = [
@@ -472,9 +533,26 @@ class MiniMaxH3PipelineTest(unittest.TestCase):
         self.assertEqual(chained["19"]["inputs"]["model"], ["5", 0])
         self.assertEqual(chained["19"]["inputs"]["lora_name"], INSTALLER.REALISM_LORA_NAME)
         self.assertEqual(chained["19"]["inputs"]["strength_model"], 0.8)
-        self.assertEqual(chained["10"]["inputs"]["model"], ["19", 0])
-        self.assertEqual(chained["12"]["inputs"]["model"], ["19", 0])
+        self.assertEqual(chained["50"]["class_type"], "MiniMaxH3SigmaShift")
+        self.assertEqual(chained["50"]["inputs"]["model"], ["19", 0])
+        self.assertEqual(chained["10"]["inputs"]["model"], ["50", 0])
+        self.assertEqual(chained["12"]["inputs"]["model"], ["50", 0])
         self.assertTrue(chained["8"]["inputs"]["prompt"].startswith("r34l1sm, "))
+
+        unshifted = PIPELINE.build_api_prompt(
+            precision="fp8",
+            prompt="Cinematic shot",
+            width=768,
+            height=1344,
+            length=124,
+            steps=20,
+            seed=13,
+            output_prefix="out/unshifted",
+            shift_video=0.0,
+            shift_audio=0.0,
+        )
+        self.assertNotIn("50", unshifted)
+        self.assertEqual(unshifted["10"]["inputs"]["model"], ["1", 0])
 
         std_realism = PIPELINE.build_api_prompt(
             precision="fp8",
@@ -633,9 +711,206 @@ class MiniMaxH3CharacterSwapTest(unittest.TestCase):
         self.assertEqual(graph["16"]["inputs"]["fps"], 24.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class MiniMaxH3CodecOPSDExtraTest(unittest.TestCase):
+    def test_builds_codecopsd_extra_model_specs_and_reuses_base_weights(self):
+        specs = INSTALLER.build_model_specs(
+            "int8",
+            include_turbo=False,
+            task="ref2va",
+            include_codecopsd=True,
+        )
+        self.assertIn("minimax_h3_ref2va_pruned_int8_convrot.safetensors", specs)
+        self.assertIn(INSTALLER.TEXT_ENCODER_NAME, specs)
+        self.assertIn(INSTALLER.AUDIO_VAE_NAME, specs)
+        self.assertEqual(specs[INSTALLER.PIKA_H3_FLEX_LORA_NAME][0], "loras")
+        self.assertEqual(specs[INSTALLER.CODECOPSD_LORA_NAME][0], "loras")
+        self.assertEqual(specs[INSTALLER.TAEH3_NAME][0], "vae_approx")
+        self.assertEqual(specs[INSTALLER.SOL_VIDEO_VAE_NAME][0], "vae")
+        self.assertNotIn("minimax_h3_video_vae_int8_convrot.safetensors", specs)
+        self.assertEqual(len(specs), 7)
 
+        with self.assertRaisesRegex(ValueError, "ref2va"):
+            INSTALLER.build_model_specs("int8", include_turbo=False, task="fl2va", include_codecopsd=True)
+
+    def test_sync_comfyui_checks_sparse_attention_and_installs_codecopsd_idempotently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            (comfy / "comfy_extras").mkdir(parents=True)
+            (comfy / "main.py").write_text("", encoding="utf-8")
+            (comfy / "comfy_extras" / "nodes_minimax_h3.py").write_text("", encoding="utf-8")
+            self.assertTrue(INSTALLER.environment_ready(comfy, require_sparse_attention=False))
+            self.assertFalse(INSTALLER.environment_ready(comfy, require_sparse_attention=True))
+            with patch.object(INSTALLER, "run") as run_fn:
+                INSTALLER.sync_comfyui_repository(comfy, require_sparse_attention=True)
+            self.assertEqual(run_fn.call_count, 2)
+            self.assertIn("fetch", run_fn.call_args_list[0].args[0])
+
+            node_dir = comfy / "custom_nodes" / "ComfyUI-CodecOPSD"
+            node_dir.mkdir(parents=True)
+            (node_dir / "nodes.py").write_text("# ok\n", encoding="utf-8")
+            (node_dir / "requirements.txt").write_text("pyyaml\n", encoding="utf-8")
+            (node_dir / ".codecopsd-installed-commit").write_text(f"{INSTALLER.CODECOPSD_COMMIT}\n", encoding="utf-8")
+            (node_dir / ".codecopsd-deps-commit").write_text(f"{INSTALLER.CODECOPSD_COMMIT}\n", encoding="utf-8")
+            with patch.object(INSTALLER, "codecopsd_deps_ready", return_value=True), patch.object(
+                INSTALLER, "run"
+            ) as run_mock, patch.object(INSTALLER, "install_requirements") as req_mock:
+                INSTALLER.ensure_codecopsd_custom_node(comfy, python=sys.executable)
+            run_mock.assert_not_called()
+            req_mock.assert_not_called()
+
+    def test_builds_codecopsd_extra_graph_image_only_and_with_video_ref(self):
+        graph_img_only = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="In <Picture 3>, {{ref 1}} wearing {{ref 2}} walks toward camera",
+            width=768,
+            height=1024,
+            length=124,
+            steps=6,
+            seed=2026,
+            output_prefix="gpu-cloud-runner/job1/MINIMAX_H3_REF2VA_CODECOPSD_EXTRA",
+            task="ref2va",
+            ref_image_names=["face.png", "outfit.png", "bg.png"],
+            codecopsd_extra=True,
+        )
+        self.assertEqual(graph_img_only["1"]["inputs"]["unet_name"], "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+        self.assertEqual(graph_img_only["3"]["inputs"]["vae_name"], INSTALLER.TAEH3_NAME)
+        self.assertEqual(graph_img_only["42"]["inputs"]["vae_name"], INSTALLER.SOL_VIDEO_VAE_NAME)
+        self.assertEqual(graph_img_only["5"]["inputs"]["lora_name"], INSTALLER.PIKA_H3_FLEX_LORA_NAME)
+        self.assertEqual(graph_img_only["40"]["class_type"], "BlockSparseAttention")
+        self.assertEqual(graph_img_only["40"]["inputs"]["selection"], "sol-attn")
+        self.assertEqual(graph_img_only["40"]["inputs"]["model"], ["5", 0])
+        self.assertEqual(graph_img_only["41"]["class_type"], "CodecOPSDLoRA")
+        self.assertEqual(graph_img_only["41"]["inputs"]["lora_name"], INSTALLER.CODECOPSD_LORA_NAME)
+        self.assertEqual(graph_img_only["41"]["inputs"]["model"], ["40", 0])
+        self.assertTrue(graph_img_only["41"]["inputs"]["sage_attention"])
+        self.assertEqual(graph_img_only["8"]["class_type"], "CodecOPSDRef2VAEncode")
+        self.assertEqual(graph_img_only["8"]["inputs"]["vae"], ["3", 0])
+        self.assertEqual(graph_img_only["8"]["inputs"]["prompt"], "In <Picture 3>, <Picture 1> wearing <Picture 2> walks toward camera")
+        self.assertEqual(graph_img_only["8"]["inputs"]["picture_size"], "Adjusted (CodecOPSD)")
+        self.assertEqual(graph_img_only["8"]["inputs"]["vlm_precision"], "bf16")
+        self.assertEqual(graph_img_only["8"]["inputs"]["ref_images.ref_image_2"], ["22", 0])
+        self.assertNotIn("ref_videos.ref_video_0", graph_img_only["8"]["inputs"])
+        self.assertEqual(graph_img_only["10"]["inputs"]["model"], ["41", 0])
+        self.assertEqual(graph_img_only["11"]["inputs"]["sampler_name"], "lcm")
+        self.assertEqual(graph_img_only["12"]["class_type"], "ManualSigmas")
+        self.assertEqual(graph_img_only["12"]["inputs"]["sigmas"], PIPELINE.CODECOPSD_SIGMAS)
+        self.assertEqual(graph_img_only["14"]["inputs"]["vae"], ["42", 0])
+        self.assertEqual(graph_img_only["15"]["class_type"], "VAEDecodeAudio")
+        self.assertEqual(graph_img_only["16"]["inputs"]["audio"], ["15", 0])
+        self.assertEqual(graph_img_only["17"]["class_type"], "FastSaveVideoCodecOPSD")
+        self.assertEqual(graph_img_only["17"]["inputs"]["encoder"], "auto")
+
+        graph_toggles = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="Replace background with <Picture 2> following <Video 1>",
+            width=768,
+            height=1344,
+            length=175,
+            steps=6,
+            seed=77,
+            output_prefix="out/bg_swap",
+            task="ref2va",
+            ref_image_names=["char.png", "bg.png"],
+            ref_video_names=["motion.mp4"],
+            codecopsd_extra=True,
+            codecopsd_enabled=False,
+            sol_attn=False,
+            picture_size="official",
+            video_size="exact",
+            gpu_video_encode=False,
+            generate_audio=False,
+            realism_strength=0.8,
+        )
+        self.assertNotIn("40", graph_toggles)
+        self.assertNotIn("41", graph_toggles)
+        self.assertEqual(graph_toggles["19"]["inputs"]["lora_name"], INSTALLER.REALISM_LORA_NAME)
+        self.assertEqual(graph_toggles["10"]["inputs"]["model"], ["19", 0])
+        self.assertEqual(graph_toggles["8"]["inputs"]["codec_pruning"], "off")
+        self.assertFalse(graph_toggles["8"]["inputs"]["vlm_drop"])
+        self.assertEqual(graph_toggles["8"]["inputs"]["picture_size"], "Official setting")
+        self.assertEqual(graph_toggles["8"]["inputs"]["video_size"], "Exact input size")
+        self.assertEqual(graph_toggles["8"]["inputs"]["ref_videos.ref_video_0"], ["60", 0])
+        self.assertNotIn("15", graph_toggles)
+        self.assertNotIn("audio", graph_toggles["16"]["inputs"])
+        self.assertEqual(graph_toggles["17"]["class_type"], "SaveVideo")
+
+        graph_keep_audio = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="In <Picture 3>, <Picture 1> talks like <Video 1>",
+            width=768,
+            height=1024,
+            length=175,
+            steps=6,
+            seed=99,
+            output_prefix="out/keep_audio",
+            task="ref2va",
+            ref_image_names=["char.png", "face.png", "bg.png"],
+            ref_video_names=["motion.mp4"],
+            codecopsd_extra=True,
+            keep_video_audio=True,
+        )
+        self.assertEqual(graph_keep_audio["65"]["class_type"], "GetVideoComponents")
+        self.assertEqual(graph_keep_audio["65"]["inputs"]["video"], ["60", 0])
+        self.assertEqual(graph_keep_audio["8"]["inputs"]["ref_video_audios.ref_video_audio_0"], ["65", 1])
+        self.assertEqual(graph_keep_audio["16"]["inputs"]["audio"], ["65", 1])
+        self.assertNotIn("15", graph_keep_audio)
+
+    def test_codecopsd_extra_validations_and_stage_log_parser(self):
+        with self.assertRaisesRegex(ValueError, "6 steps"):
+            PIPELINE.build_api_prompt(
+                precision="int8",
+                prompt="x",
+                width=576,
+                height=768,
+                length=124,
+                steps=8,
+                seed=1,
+                output_prefix="out/x",
+                task="ref2va",
+                codecopsd_extra=True,
+            )
+        with self.assertRaisesRegex(ValueError, "bội số của 32"):
+            PIPELINE.resolve_dimensions(570, 768, strict_multiple=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_file = Path(directory) / "comfyui.log"
+            log_file.write_text(
+                "\n".join([
+                    "INFO loading",
+                    '[CodecOPSD] {"stage": "gaze", "s": 0.41}',
+                    '[CodecOPSD] {"stage": "vlm", "s": 2.34}',
+                    '[CodecOPSD] {"stage": "dit_call", "s": 4.0, "tokens": 22000, "tokens_full": 50000}',
+                    '[CodecOPSD] {"stage": "dit_call", "s": 4.2, "tokens": 22000, "tokens_full": 50000}',
+                    '[CodecOPSD] {"stage": "save", "encoder": "h264_nvenc", "node_s": 0.8}',
+                ]),
+                encoding="utf-8",
+            )
+            metrics = PIPELINE.parse_codecopsd_stage_logs(log_file)
+        self.assertEqual(metrics["dit_calls"], 2)
+        self.assertEqual(metrics["dit_total_s"], 8.2)
+        self.assertEqual(metrics["dit_avg_step_s"], 4.1)
+        self.assertEqual(metrics["tokens_kept"], 22000)
+        self.assertEqual(metrics["tokens_full"], 50000)
+        self.assertEqual(metrics["save"]["encoder"], "h264_nvenc")
+
+        with patch.object(sys, "argv", [
+            "minimax_h3_pipeline.py",
+            "--comfyui", "/workspace/ComfyUI",
+            "--task", "ref2va",
+            "--codecopsd-extra",
+            "--videos", "clip.mp4",
+            "--start", "2.2",
+            "--duration", "7",
+            "--output-dir", "/tmp/out",
+        ]):
+            parsed_start = PIPELINE.parse_args()
+        self.assertEqual(parsed_start.start, 2.2)
+        with patch.object(PIPELINE.subprocess, "run") as run_mock:
+            PIPELINE.trim_ref_video(Path("in.mp4"), Path("out.mp4"), start_seconds=2.2, duration_seconds=7.0)
+        ffmpeg_cmd = run_mock.call_args.args[0]
+        self.assertEqual(ffmpeg_cmd[0], "ffmpeg")
+        self.assertIn("2.200000", ffmpeg_cmd)
+        self.assertIn("7.000000", ffmpeg_cmd)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 REMOTE_DIR = Path(__file__).resolve().parent
@@ -77,6 +78,124 @@ class FlashVSRUpscalePipelineTest(unittest.TestCase):
         self.assertNotIn("11", raw_silent)
         self.assertEqual(raw_silent["16"]["inputs"]["images"], ["10", 0])
         self.assertNotIn("audio", raw_silent["16"]["inputs"])
+
+    def test_select_flashvsr_runtime_profile_branches_t4_vs_l4(self):
+        t4 = FLASHVSR.select_flashvsr_runtime_profile(
+            {"capability": [7, 5], "vram_gib": 14.56, "gpu_name": "Tesla T4"},
+            sage_ready=True,
+            tile_size=384,
+            tile_overlap=48,
+            precision="auto",
+        )
+        self.assertEqual(t4["profile"], "t4_low_vram")
+        self.assertTrue(t4["is_low_vram"])
+        self.assertEqual(t4["precision"], "fp16")
+        self.assertFalse(t4["sageattention"])
+        self.assertEqual(t4["tile_size"], 256)
+        self.assertEqual(t4["tile_overlap"], 32)
+        self.assertTrue(t4["disable_dynamic_vram"])
+
+        l4 = FLASHVSR.select_flashvsr_runtime_profile(
+            {"capability": [8, 9], "vram_gib": 22.5, "gpu_name": "NVIDIA L4"},
+            sage_ready=True,
+            tile_size=384,
+            tile_overlap=48,
+            precision="auto",
+        )
+        self.assertEqual(l4["profile"], "l4_or_high_vram")
+        self.assertFalse(l4["is_low_vram"])
+        self.assertEqual(l4["precision"], "bf16")
+        self.assertTrue(l4["sageattention"])
+        self.assertEqual(l4["tile_size"], 384)
+        self.assertEqual(l4["tile_overlap"], 48)
+        self.assertFalse(l4["disable_dynamic_vram"])
+
+        override = FLASHVSR.select_flashvsr_runtime_profile(
+            {"capability": [7, 5], "vram_gib": 14.56},
+            sage_ready=False,
+            precision="bf16",
+        )
+        self.assertEqual(override["precision"], "bf16")
+
+    def test_select_safe_flashvsr_scale_prevents_cpu_ram_oom_and_keeps_4x_when_safe(self):
+        scale_51g, note_51g = FLASHVSR.select_safe_flashvsr_scale(
+            768,
+            1344,
+            360,
+            requested_scale=4,
+            short_edge=1080,
+            ram_gib=51.0,
+            is_low_vram=False,
+        )
+        self.assertEqual(scale_51g, 2)
+        self.assertIsNotNone(note_51g)
+
+        scale_small_src, note_small = FLASHVSR.select_safe_flashvsr_scale(
+            360,
+            640,
+            120,
+            requested_scale=4,
+            short_edge=1080,
+            ram_gib=51.0,
+            is_low_vram=True,
+        )
+        self.assertEqual(scale_small_src, 4)
+        self.assertIsNone(note_small)
+
+        scale_l4_short, note_l4 = FLASHVSR.select_safe_flashvsr_scale(
+            768,
+            1344,
+            175,
+            requested_scale=4,
+            short_edge=1080,
+            ram_gib=53.0,
+            is_low_vram=False,
+        )
+        self.assertEqual(scale_l4_short, 4)
+        self.assertIsNone(note_l4)
+
+    def test_patch_flashvsr_node_guards_sageattention_and_tile_ram_idempotently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dit_path = root / "FlashVSR" / "models" / "wan_video_dit.py"
+            dit_path.parent.mkdir(parents=True)
+            dit_path.write_text(
+                "try:\n"
+                "    from sageattention import sageattn\n"
+                "    SAGE_ATTN_AVAILABLE = True\n"
+                "except ModuleNotFoundError:\n"
+                "    SAGE_ATTN_AVAILABLE = False\n"
+                "def flash_attention(q, k, v, enable_sageattention=True):\n"
+                "    if False:\n"
+                "        pass\n"
+                "    elif SAGE_ATTN_AVAILABLE:\n"
+                "        return sageattn(q, k, v)\n",
+                encoding="utf-8",
+            )
+            node_py = root / "AILab_FlashVSR.py"
+            node_py.write_text(
+                "def _tile():\n"
+                "    canvas = torch.zeros((nf, oh, ow, C), dtype=torch.float32)\n"
+                "    weights = torch.zeros_like(canvas)\n"
+                "    for _ in range(1):\n"
+                "        if True:\n"
+                "            canvas[:, oy1:oy2, ox1:ox2, :] += tres * mask\n"
+                "            weights[:, oy1:oy2, ox1:ox2, :] += mask\n"
+                "    weights[weights == 0] = 1.0\n"
+                "    return canvas / weights\n",
+                encoding="utf-8",
+            )
+            FLASHVSR.patch_flashvsr_node(root)
+            patched_dit = dit_path.read_text(encoding="utf-8")
+            patched_node = node_py.read_text(encoding="utf-8")
+            self.assertIn("FLASHVSR_DISABLE_SAGE", patched_dit)
+            self.assertIn("elif enable_sageattention and SAGE_ATTN_AVAILABLE:", patched_dit)
+            self.assertIn("dtype=torch.float16", patched_node)
+            self.assertIn("weights = torch.zeros((nf, oh, ow, 1), dtype=torch.float16)", patched_node)
+            self.assertIn("canvas.div_(weights)", patched_node)
+            FLASHVSR.patch_flashvsr_node(root)
+            self.assertEqual(dit_path.read_text(encoding="utf-8"), patched_dit)
+            self.assertEqual(node_py.read_text(encoding="utf-8"), patched_node)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ Trên macOS cũng có thể double-click `start.command` sau lần `npm install`
 1. Paste nguyên lệnh direct SSH hiện tại, ví dụ `ssh -p 22 -i ~/.ssh/id_ed25519 root@DIRECT_IP`.
 2. Chọn ảnh hoặc video reference.
 3. Nhập thư mục job trên remote và command chạy model.
-4. Bấm **Run on cloud GPU**. App dùng native `scp` để upload, native `ssh` để stream log, rồi native `scp -r` tải toàn bộ `{output_dir}` vào `outputs/<job-id>`.
+4. Bấm **Run on cloud GPU**. App dùng native `scp` để upload, native `ssh` để stream log, rồi native `scp -r` tải toàn bộ `{output_dir}` vào `outputs/<dd-mm-yyyy>/<job-id>`. Thư mục ngày lấy theo thời điểm tạo job, ví dụ `outputs/10-12-2026/10-12-2026-00-39/`.
 
 Có thể bật **Xoá watermark AIGC sau khi chạy** để thêm bước hậu xử lý cho các MP4 trong output bằng worker Wan 2.1 tối ưu (`10` steps, `strength 0.45`, `BF16 + TF32`, tải song song 8 luồng + bỏ qua UMT5-XXL khi đã cache prompt). Worker dùng `ffprobe` để đọc kích thước/FPS gốc, giới hạn tối đa `30 fps`, chạy Wan ở tối đa `720p` (`81` frame/chunk) kèm log tiến độ từng step rồi dùng FFmpeg (NVENC/x264) dịch lưới pixel, thêm nhiễu cảm biến nhẹ, làm sạch track audio (`adelay + bandpass + resample AAC`), upscale Lanczos về lại độ phân giải gốc và xoá sạch metadata; file gốc vẫn được giữ lại.
 

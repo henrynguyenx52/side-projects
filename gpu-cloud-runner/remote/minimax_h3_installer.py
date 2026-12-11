@@ -26,6 +26,8 @@ TURBO_LORA_FL2V_NAME = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensor
 TURBO_LORA_FL2V_URL = f"https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/{TURBO_LORA_FL2V_NAME}"
 TURBO_LORA_REF2V_NAME = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
 TURBO_LORA_REF2V_URL = f"{HF_BASE}/loras/{TURBO_LORA_REF2V_NAME}"
+TURBO_LORA_REF2V_8STEP_NAME = "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"
+TURBO_LORA_REF2V_8STEP_URL = f"https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/{TURBO_LORA_REF2V_8STEP_NAME}"
 REALISM_LORA_NAME = "h3-realism-people-t2v-i2v-r2v.safetensors"
 REALISM_LORA_URL = f"https://huggingface.co/fal/MiniMax-H3-Realism-People-LoRA/resolve/main/{REALISM_LORA_NAME}"
 DMD_TURBO_LORA_REF2V_NAME = "minimax_h3_dmd_ref2va_8step_turbo_pruned.safetensors"
@@ -34,6 +36,16 @@ CHARACTER_SWAP_LORA_NAME = "minimax_h3_character_swap_v1.1_ref2va_fro.safetensor
 CHARACTER_SWAP_LORA_URL = f"https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/resolve/main/loras/{CHARACTER_SWAP_LORA_NAME}"
 VIDEO_VAE_FP16_NAME = "minimax_h3_video_vae_fp16.safetensors"
 VIDEO_VAE_FP16_URL = f"{HF_BASE}/vae/{VIDEO_VAE_FP16_NAME}"
+CODECOPSD_REPO_URL = "https://github.com/Kiteretsu77/CodecOPSD.git"
+CODECOPSD_COMMIT = "9a0e06b8d7b27ca5fa401c444006d5ace9d1fdad"
+CODECOPSD_LORA_NAME = "codecopsd_minimax_h3_ref2va.safetensors"
+CODECOPSD_LORA_URL = f"https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA/resolve/main/{CODECOPSD_LORA_NAME}"
+PIKA_H3_FLEX_LORA_NAME = "pika_h3_flex_ref2va_comfy_bf16.safetensors"
+PIKA_H3_FLEX_LORA_URL = f"https://huggingface.co/Pika-Labs/Pika-H3-Flex/resolve/main/comfy/loras/{PIKA_H3_FLEX_LORA_NAME}"
+TAEH3_NAME = "taeh3.safetensors"
+TAEH3_URL = f"https://github.com/madebyollin/taehv/raw/main/safetensors/{TAEH3_NAME}"
+SOL_VIDEO_VAE_NAME = "minimax_h3_sol_vae_fp16.safetensors"
+SOL_VIDEO_VAE_URL = f"{HF_BASE}/vae/{SOL_VIDEO_VAE_NAME}"
 # Backward-compatible alias for existing callers/tests.
 TURBO_LORA_NAME = TURBO_LORA_FL2V_NAME
 TURBO_LORA_URL = TURBO_LORA_FL2V_URL
@@ -223,6 +235,26 @@ def ensure_torch(python):
         raise RuntimeError(f"Đã cài PyTorch ({cu_tag}) nhưng torch.cuda.is_available() vẫn là False")
 
 
+def detect_system_ram_gib():
+    """Return total host RAM in GiB, or 0.0 if unavailable."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return round(int(parts[1]) / (1024 ** 2), 2)
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                return round((page_size * phys_pages) / (1024 ** 3), 2)
+        except (ValueError, OSError):
+            pass
+    return 0.0
+
+
 def detect_cuda_environment(python=sys.executable):
     probe = """
 import json, torch
@@ -252,25 +284,33 @@ def build_model_specs(
     task="fl2va",
     include_realism=False,
     include_character_swap=False,
+    turbo_steps=None,
+    include_codecopsd=False,
 ):
     if precision not in PRECISION_PROFILES:
         raise ValueError(f"Precision không hợp lệ: {precision}")
     if task not in VALID_TASKS:
         raise ValueError(f"Task không hợp lệ: {task}")
+    if include_codecopsd and task == "fl2va":
+        raise ValueError("CodecOPSD Extra Accelerated chỉ hỗ trợ task ref2va hoặc all")
     profile = PRECISION_PROFILES[precision]
     selected_tasks = ("fl2va", "ref2va") if task == "all" else (task,)
+    need_standard_video_vae = (not include_codecopsd) or include_turbo or include_character_swap or task == "all"
     video_vae_name = VIDEO_VAE_FP16_NAME if (include_character_swap and not include_turbo) else profile["video_vae"]
     specs = {
         TEXT_ENCODER_NAME: ("text_encoders", f"{HF_BASE}/text_encoders/{TEXT_ENCODER_NAME}"),
-        video_vae_name: ("vae", f"{HF_BASE}/vae/{video_vae_name}"),
         AUDIO_VAE_NAME: ("vae", f"{HF_BASE}/vae/{AUDIO_VAE_NAME}"),
     }
+    if need_standard_video_vae:
+        specs[video_vae_name] = ("vae", f"{HF_BASE}/vae/{video_vae_name}")
     for item in selected_tasks:
         diffusion_name = profile[item]
         specs[diffusion_name] = ("diffusion_models", f"{HF_BASE}/diffusion_models/{diffusion_name}")
         if include_turbo:
             if item == "fl2va":
                 specs[TURBO_LORA_FL2V_NAME] = ("loras", TURBO_LORA_FL2V_URL)
+            elif turbo_steps == 8:
+                specs[TURBO_LORA_REF2V_8STEP_NAME] = ("loras", TURBO_LORA_REF2V_8STEP_URL)
             else:
                 specs[TURBO_LORA_REF2V_NAME] = ("loras", TURBO_LORA_REF2V_URL)
     if include_realism:
@@ -279,6 +319,11 @@ def build_model_specs(
         specs[VIDEO_VAE_FP16_NAME] = ("vae", VIDEO_VAE_FP16_URL)
         specs[DMD_TURBO_LORA_REF2V_NAME] = ("loras", DMD_TURBO_LORA_REF2V_URL)
         specs[CHARACTER_SWAP_LORA_NAME] = ("loras", CHARACTER_SWAP_LORA_URL)
+    if include_codecopsd:
+        specs[PIKA_H3_FLEX_LORA_NAME] = ("loras", PIKA_H3_FLEX_LORA_URL)
+        specs[CODECOPSD_LORA_NAME] = ("loras", CODECOPSD_LORA_URL)
+        specs[TAEH3_NAME] = ("vae_approx", TAEH3_URL)
+        specs[SOL_VIDEO_VAE_NAME] = ("vae", SOL_VIDEO_VAE_URL)
     return specs
 
 
@@ -366,10 +411,31 @@ def find_nvcc():
     return str(cuda_nvcc) if cuda_nvcc.is_file() else None
 
 
+def detect_cuda_capability(python=sys.executable):
+    """Return CUDA compute capability as (major, minor), or None if unavailable."""
+    try:
+        info = detect_cuda_environment(python)
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return None
+    cap = info.get("capability") or []
+    if len(cap) >= 2 and cap[0]:
+        return (int(cap[0]), int(cap[1]))
+    return None
+
+
 def install_sageattention(python):
     if sageattention_ready(python):
         print("SageAttention đã vượt qua kiểm tra kernel GPU; dùng bản đang cài", flush=True)
         return True
+
+    cap = detect_cuda_capability(python)
+    if cap is not None and cap < (8, 0):
+        print(
+            f"GPU compute capability {cap[0]}.{cap[1]} < 8.0 (không hỗ trợ SageAttention 2); "
+            "bỏ qua cài/build và dùng PyTorch SDPA mặc định.",
+            flush=True,
+        )
+        return False
 
     try:
         filename = sage_wheel_name(python)
@@ -454,36 +520,95 @@ def minimax_nodes_present(comfyui):
     return (comfyui / "comfy_extras" / "nodes_minimax_h3.py").is_file()
 
 
-def sync_comfyui_repository(comfyui):
+def sparse_attention_nodes_present(comfyui):
+    return (comfyui / "comfy_extras" / "nodes_sparse_attention.py").is_file()
+
+
+def sync_comfyui_repository(comfyui, require_sparse_attention=False):
     pending = comfyui / PENDING_REQUIREMENTS
     if not (comfyui / "main.py").is_file():
         run(["git", "clone", "--depth", "1", "https://github.com/Comfy-Org/ComfyUI.git", str(comfyui)])
         pending.touch()
-    elif not minimax_nodes_present(comfyui):
-        print("ComfyUI hiện có chưa hỗ trợ MiniMax H3; đang cập nhật lên bản mới nhất", flush=True)
+    elif not minimax_nodes_present(comfyui) or (require_sparse_attention and not sparse_attention_nodes_present(comfyui)):
+        print("ComfyUI hiện có chưa đủ node MiniMax H3 / Sol-Attn; đang cập nhật lên bản mới nhất", flush=True)
         run(["git", "fetch", "--depth", "1", "origin", "master"], cwd=comfyui)
         run(["git", "reset", "--hard", "FETCH_HEAD"], cwd=comfyui)
         pending.touch()
 
 
-def ensure_comfyui_requirements(comfyui):
+def ensure_comfyui_requirements(comfyui, require_sparse_attention=False):
     pending = comfyui / PENDING_REQUIREMENTS
     if pending.is_file():
         install_requirements(sys.executable, comfyui)
         pending.unlink()
     if not minimax_nodes_present(comfyui):
         raise RuntimeError(f"ComfyUI tại {comfyui} vẫn thiếu comfy_extras/nodes_minimax_h3.py sau khi cập nhật")
+    if require_sparse_attention and not sparse_attention_nodes_present(comfyui):
+        raise RuntimeError(
+            f"ComfyUI tại {comfyui} vẫn thiếu comfy_extras/nodes_sparse_attention.py (yêu cầu ComfyUI >= v0.44.0)"
+        )
 
 
-def ensure_comfyui_repository(comfyui):
-    sync_comfyui_repository(comfyui)
-    ensure_comfyui_requirements(comfyui)
+def ensure_comfyui_repository(comfyui, require_sparse_attention=False):
+    sync_comfyui_repository(comfyui, require_sparse_attention=require_sparse_attention)
+    ensure_comfyui_requirements(comfyui, require_sparse_attention=require_sparse_attention)
 
 
-def environment_ready(comfyui):
+def codecopsd_deps_ready(python=sys.executable):
+    try:
+        result = subprocess.run(
+            [python, "-c", "import codecopsd_codec, imageio_ffmpeg, yaml"],
+            capture_output=True, text=True, timeout=15,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_codecopsd_custom_node(comfyui, python=sys.executable):
+    """Install ComfyUI-CodecOPSD at a pinned commit and its Python dependencies idempotently."""
+    node_dir = comfyui / "custom_nodes" / "ComfyUI-CodecOPSD"
+    commit_marker = node_dir / ".codecopsd-installed-commit"
+    deps_marker = node_dir / ".codecopsd-deps-commit"
+    installed_commit = commit_marker.read_text(encoding="utf-8").strip() if commit_marker.is_file() else ""
+    node_files_ok = (node_dir / "nodes.py").is_file() and (node_dir / "requirements.txt").is_file()
+    if not (node_files_ok and installed_commit == CODECOPSD_COMMIT):
+        emit_progress(16, f"Cài ComfyUI-CodecOPSD ({CODECOPSD_COMMIT[:8]})")
+        node_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="h3-codecopsd-") as temporary:
+            repo_dir = Path(temporary) / "CodecOPSD"
+            run(["git", "init", str(repo_dir)])
+            run(["git", "-C", str(repo_dir), "remote", "add", "origin", CODECOPSD_REPO_URL])
+            try:
+                run(["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", CODECOPSD_COMMIT])
+                run(["git", "-C", str(repo_dir), "checkout", "-f", "FETCH_HEAD"])
+            except subprocess.SubprocessError:
+                run(["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", "main"])
+                run(["git", "-C", str(repo_dir), "checkout", "-f", CODECOPSD_COMMIT])
+            source_comfy = repo_dir / "comfyui"
+            if not (source_comfy / "nodes.py").is_file():
+                raise RuntimeError(f"CodecOPSD commit {CODECOPSD_COMMIT} không chứa comfyui/nodes.py")
+            stage_dir = node_dir.parent / f".ComfyUI-CodecOPSD-stage-{os.getpid()}"
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            shutil.copytree(source_comfy, stage_dir)
+            (stage_dir / ".codecopsd-installed-commit").write_text(f"{CODECOPSD_COMMIT}\n", encoding="utf-8")
+            shutil.rmtree(node_dir, ignore_errors=True)
+            stage_dir.rename(node_dir)
+    deps_commit = deps_marker.read_text(encoding="utf-8").strip() if deps_marker.is_file() else ""
+    if deps_commit != CODECOPSD_COMMIT or not codecopsd_deps_ready(python):
+        emit_progress(18, "Cài dependency cho ComfyUI-CodecOPSD (codecopsd-codec)")
+        install_requirements(python, node_dir)
+        if not codecopsd_deps_ready(python):
+            raise RuntimeError("Đã cài requirements của ComfyUI-CodecOPSD nhưng thiếu codecopsd_codec / imageio_ffmpeg / yaml")
+        deps_marker.write_text(f"{CODECOPSD_COMMIT}\n", encoding="utf-8")
+    return node_dir
+
+
+def environment_ready(comfyui, require_sparse_attention=False):
     return (
         (comfyui / "main.py").is_file()
         and minimax_nodes_present(comfyui)
+        and (not require_sparse_attention or sparse_attention_nodes_present(comfyui))
         and not (comfyui / PENDING_REQUIREMENTS).exists()
         and bool(shutil.which("ffmpeg"))
     )
@@ -889,9 +1014,9 @@ def download_models(comfyui, models, expected_bytes=0, cache_dir=None):
             monitor_thread.join(timeout=1.0)
 
 
-def _prepare_runtime_and_repo(comfyui, timings):
+def _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=False):
     """Run PyTorch check/install alongside system tools and ComfyUI git sync."""
-    need_repo_or_tools = not (environment_ready(comfyui) and shutil.which("aria2c"))
+    need_repo_or_tools = not (environment_ready(comfyui, require_sparse_attention=require_sparse_attention) and shutil.which("aria2c"))
     emit_progress(12, "Kiểm tra song song PyTorch, ComfyUI & aria2c/ffmpeg")
     if not need_repo_or_tools:
         with record_stage(timings, "pytorch"):
@@ -906,7 +1031,7 @@ def _prepare_runtime_and_repo(comfyui, timings):
         with record_stage(timings, "dependencies_git"):
             with ThreadPoolExecutor(max_workers=2) as subpool:
                 tools_future = subpool.submit(ensure_system_tools)
-                git_future = subpool.submit(sync_comfyui_repository, comfyui)
+                git_future = subpool.submit(sync_comfyui_repository, comfyui, require_sparse_attention)
                 tools_future.result()
                 git_future.result()
 
@@ -917,9 +1042,11 @@ def _prepare_runtime_and_repo(comfyui, timings):
         tools_future.result()
 
 
-def _finish_python_and_sage(comfyui, timings):
+def _finish_python_and_sage(comfyui, timings, include_codecopsd=False):
     with record_stage(timings, "dependencies_pip"):
-        ensure_comfyui_requirements(comfyui)
+        ensure_comfyui_requirements(comfyui, require_sparse_attention=include_codecopsd)
+        if include_codecopsd:
+            ensure_codecopsd_custom_node(comfyui, sys.executable)
     emit_progress(18, "Cài & kiểm tra SageAttention song song lúc tải model")
     with record_stage(timings, "sageattention"):
         return install_sageattention(sys.executable)
@@ -933,6 +1060,8 @@ def install_all(
     include_turbo=True,
     include_realism=False,
     include_character_swap=False,
+    turbo_steps=None,
+    include_codecopsd=False,
     task="fl2va",
     timings=None,
 ):
@@ -942,7 +1071,7 @@ def install_all(
     comfyui.parent.mkdir(parents=True, exist_ok=True)
     with (comfyui.parent / f".{comfyui.name}-minimax-h3-setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _prepare_runtime_and_repo(comfyui, timings)
+        _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=include_codecopsd)
         cuda_info = detect_cuda_environment(sys.executable)
         resolved_precision = resolve_precision(precision, cuda_info.get("cuda"))
         models = build_model_specs(
@@ -951,6 +1080,8 @@ def install_all(
             task=task,
             include_realism=include_realism,
             include_character_swap=include_character_swap,
+            turbo_steps=turbo_steps,
+            include_codecopsd=include_codecopsd,
         )
         print(
             f"GPU: {cuda_info.get('gpu_name')} ({cuda_info.get('vram_gib')} GiB VRAM) · "
@@ -969,7 +1100,7 @@ def install_all(
                 return download_models(comfyui, models)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            python_future = pool.submit(_finish_python_and_sage, comfyui, timings)
+            python_future = pool.submit(_finish_python_and_sage, comfyui, timings, include_codecopsd)
             download_future = pool.submit(run_download_track)
             sage_ok = python_future.result()
             results = download_future.result()
@@ -992,6 +1123,7 @@ def parse_args():
     parser.add_argument("--no-turbo", action="store_true")
     parser.add_argument("--realism", action="store_true")
     parser.add_argument("--character-swap", action="store_true")
+    parser.add_argument("--codecopsd", action="store_true")
     return parser.parse_args()
 
 
@@ -1009,6 +1141,7 @@ def main():
         include_turbo=not args.no_turbo,
         include_realism=args.realism,
         include_character_swap=args.character_swap,
+        include_codecopsd=args.codecopsd,
         task=args.task,
         timings=timings,
     )
