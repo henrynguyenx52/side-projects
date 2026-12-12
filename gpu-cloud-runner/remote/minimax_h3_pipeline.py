@@ -1113,8 +1113,8 @@ def parse_args():
 
 
 def main():
-    installer.reexec_with_torch_python_if_available()
     args = parse_args()
+    skip_setup = os.environ.get("MINIMAX_H3_SKIP_SETUP") == "1"
     max_images = 2 if args.task == "fl2va" else 9
     if len(args.images) > max_images:
         label = "FL2VA (First/Last Frame)" if args.task == "fl2va" else "Ref2VA"
@@ -1195,6 +1195,7 @@ def main():
             include_codecopsd=codecopsd_extra,
             task=args.task,
             timings=timings,
+            skip_setup=skip_setup,
         )
 
     precision = summary["precision"]
@@ -1416,6 +1417,7 @@ def main():
 
         report = {
             "task": args.task,
+            "setup_skipped": skip_setup,
             "preset_mode": "codecopsd_extra" if codecopsd_extra else ("turbo" if use_turbo else "standard"),
             "precision": precision,
             "sageattention": sage_enabled,

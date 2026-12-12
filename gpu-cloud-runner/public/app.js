@@ -17,17 +17,22 @@ const imageInput = form.elements.images;
 const videoInput = form.elements.videos;
 const audioInput = form.elements.audios;
 const imageZone = imageInput.closest('.dropzone');
-const imageDropTrigger = document.querySelector('#image-drop-trigger');
-const imageAddButton = document.querySelector('#image-add-btn');
-const imageClearButton = document.querySelector('#image-clear-btn');
-const imagePreviewGrid = document.querySelector('#image-preview-grid');
 const videoZone = videoInput.closest('.dropzone');
-const audioZone = audioInput?.closest('.dropzone');
+const audioZone = audioInput.closest('.dropzone');
 const selectedImages = [];
+const selectedVideos = [];
+const selectedAudios = [];
+const referencePickers = [
+  { input: imageInput, zone: imageZone, files: selectedImages, extensions: /\.(png|jpe?g|webp|gif|bmp|avif)$/i },
+  { input: videoInput, zone: videoZone, files: selectedVideos, extensions: /\.(mp4|m4v|mov|webm|mkv|avi|mpe?g|wmv|flv|ogv|3gp|mxf|m2ts|ts)$/i },
+  { input: audioInput, zone: audioZone, files: selectedAudios, extensions: /\.(wav|wave|mp3|m4a|aac|flac|ogg|oga|opus|aif[fc]?|wma|webm|amr)$/i },
+];
 const imagePreviewUrls = new WeakMap();
 const commandField = document.querySelector('#model-command-field');
 const commandTokens = form.querySelector('.tokens');
 const minimaxOptions = document.querySelector('#minimax-options');
+const minimaxSkipSetup = form.elements.skipSetup;
+const minimaxSkipSetupWrap = document.querySelector('#minimax-skip-setup-wrap');
 const minimaxDuration = document.querySelector('#minimax-duration');
 const minimaxStartWrap = document.querySelector('#minimax-start-wrap');
 const minimaxStart = document.querySelector('#minimax-start');
@@ -193,7 +198,7 @@ function syncMiniMaxCommand() {
   cmd = cmd.replace(/\s+--keep-video-audio/g, '');
   const rawStart = Number.parseFloat(minimaxStart?.value || '0');
   const start = Number.isFinite(rawStart) && rawStart > 0 ? String(rawStart) : '';
-  if (isRef2va && videoInput.files.length > 0) {
+  if (isRef2va && selectedVideos.length > 0) {
     cmd = cmd.replace('--output-dir', '--videos {videos} --output-dir');
     if (start) {
       cmd = cmd.replace('--output-dir', `--start ${start} --output-dir`);
@@ -204,7 +209,7 @@ function syncMiniMaxCommand() {
   }
 
   cmd = cmd.replace(/\s+--audios\s+\{audios\}/g, '');
-  if (isRef2va && audioInput?.files.length > 0) {
+  if (isRef2va && selectedAudios.length > 0) {
     cmd = cmd.replace('--output-dir', '--audios {audios} --output-dir');
   }
 
@@ -331,6 +336,9 @@ function updatePreset() {
   form.elements.command.disabled = false;
   commandField.classList.remove('hidden');
   commandTokens.classList.remove('hidden');
+  minimaxSkipSetup.checked = false;
+  minimaxSkipSetup.disabled = !(isMiniMaxRun || isMiniMaxSwap);
+  minimaxSkipSetupWrap.classList.toggle('hidden', minimaxSkipSetup.disabled);
   minimaxOptions.classList.toggle('hidden', !isMiniMaxRun);
   minimaxStartWrap?.classList.toggle('hidden', !isMiniMaxRef2va);
   minimaxGuideWrap.classList.toggle('hidden', !isMiniMaxRef2va || isCodecopsd);
@@ -371,7 +379,7 @@ function updatePreset() {
   imageZone.querySelector('small').textContent = isMiniMaxSwap
     ? 'Chọn 1–9 ảnh nhân vật mới (nên rõ mặt & trang phục)'
     : isMiniMaxRef2va
-      ? 'Thứ tự chọn = <Picture 1>, <Picture 2>… trong Prompt'
+      ? 'Thứ tự = <Picture 1>, <Picture 2>… trong Prompt'
       : isMiniMaxRun
         ? '0 ảnh = T2VA · 1 = I2VA · 2 = First+Last'
         : isScail2V53
@@ -379,7 +387,6 @@ function updatePreset() {
           : 'PNG, JPG, WEBP…';
   videoInput.disabled = hideVideoZone;
   videoZone.classList.toggle('hidden', hideVideoZone);
-  videoInput.accept = 'video/*';
   videoZone.querySelector('strong').textContent = isUpscale
     ? 'Video cần upscale (1–10 video)'
     : isMiniMaxSwap
@@ -392,12 +399,10 @@ function updatePreset() {
     : isMiniMaxSwap
       ? 'MP4, MOV, WEBM · Tự cắt theo giây bắt đầu & thời lượng'
       : isMiniMaxRef2va
-        ? 'Thứ tự chọn = <Video 1>, <Video 2>… trong Prompt'
+        ? 'Thứ tự = <Video 1>, <Video 2>… trong Prompt'
         : 'MP4, MOV, WEBM…';
-  if (audioInput && audioZone) {
-    audioInput.disabled = !showAudioZone;
-    audioZone.classList.toggle('hidden', !showAudioZone);
-  }
+  audioInput.disabled = !showAudioZone;
+  audioZone.classList.toggle('hidden', !showAudioZone);
   document.querySelector('.prompt-field').classList.toggle('hidden', preset !== 'custom' && !isMiniMaxRun && !isMiniMaxSwap);
   const note = document.querySelector('#preset-note');
   note.classList.toggle('hidden', preset === 'custom');
@@ -426,10 +431,11 @@ function updatePreset() {
   const [title, description] = notes[preset] || ['', ''];
   note.querySelector('strong').textContent = title;
   note.querySelector('span').textContent = description;
-  renderImagePreviews();
+  referencePickers.forEach(renderReferencePreviews);
 }
 
 modelPreset.addEventListener('change', updatePreset);
+form.elements.sshCommand.addEventListener('input', () => { minimaxSkipSetup.checked = false; });
 minimaxDuration.addEventListener('change', syncMiniMaxCommand);
 minimaxStart?.addEventListener('input', syncMiniMaxCommand);
 minimaxResolution.addEventListener('change', () => syncMiniMaxResolution(minimaxResolution.value));
@@ -511,19 +517,10 @@ cancelJobButton.addEventListener('click', async () => {
   }
 });
 
-for (const input of form.querySelectorAll('.dropzone input')) {
-  if (input === imageInput) continue;
-  const zone = input.closest('.dropzone');
-  input.addEventListener('change', () => {
-    renderSelected(input);
-    syncMiniMaxCommand();
-  });
-  for (const event of ['dragenter', 'dragover']) zone.addEventListener(event, () => zone.classList.add('drag'));
-  for (const event of ['dragleave', 'drop']) zone.addEventListener(event, () => zone.classList.remove('drag'));
-}
-
-function getImageOrderLabel(index, preset) {
+function getReferenceOrderLabel(type, index, preset) {
   const num = index + 1;
+  if (type === 'audio') return `<Audio ${num}>`;
+  if (type === 'video') return minimaxH3Ref2vaPresets.includes(preset) ? `<Video ${num}>` : `Video ${num}`;
   if (minimaxH3Ref2vaPresets.includes(preset) || minimaxH3SwapPresets.includes(preset)) {
     return `Ảnh ${num} · <Picture ${num}>`;
   }
@@ -553,174 +550,122 @@ function releaseImagePreviewUrl(file) {
   }
 }
 
-function syncImageInputFiles() {
-  if (typeof DataTransfer !== 'function') return;
-  try {
-    const dt = new DataTransfer();
-    for (const file of selectedImages) dt.items.add(file);
-    imageInput.files = dt.files;
-  } catch {
-    // Ignore browsers that block programmatic FileList assignment; submit reads selectedImages directly.
-  }
-}
-
-function renderImagePreviews() {
-  if (!imagePreviewGrid || !imageClearButton) return;
+function renderReferencePreviews(picker) {
+  const { zone, files } = picker;
+  const { type } = zone.dataset;
   const preset = modelPreset.value;
-  imageClearButton.classList.toggle('hidden', selectedImages.length === 0);
-  imagePreviewGrid.classList.toggle('hidden', selectedImages.length === 0);
-  imagePreviewGrid.innerHTML = '';
-  selectedImages.forEach((file, index) => {
+  const grid = zone.querySelector('.reference-preview-grid');
+  zone.querySelector('.reference-clear-btn').classList.toggle('hidden', files.length === 0);
+  grid.classList.toggle('hidden', files.length === 0);
+  grid.replaceChildren();
+  files.forEach((file, index) => {
     const card = document.createElement('div');
-    card.className = 'image-card';
+    card.className = 'reference-card';
 
     const top = document.createElement('div');
-    top.className = 'image-card-top';
+    top.className = 'reference-card-top';
     const badge = document.createElement('span');
-    badge.className = 'image-order-badge';
-    badge.textContent = getImageOrderLabel(index, preset);
+    badge.className = 'reference-order-badge';
+    badge.textContent = getReferenceOrderLabel(type, index, preset);
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
-    removeBtn.className = 'image-remove-btn';
+    removeBtn.className = 'reference-remove-btn';
     removeBtn.textContent = 'Xoá';
     removeBtn.title = `Xoá ${file.name}`;
-    removeBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      const [removed] = selectedImages.splice(index, 1);
-      if (removed) releaseImagePreviewUrl(removed);
-      syncImageInputFiles();
-      renderImagePreviews();
+    removeBtn.setAttribute('aria-label', removeBtn.title);
+    removeBtn.addEventListener('click', () => {
+      const [removed] = files.splice(index, 1);
+      if (type === 'image') releaseImagePreviewUrl(removed);
+      renderReferencePreviews(picker);
       syncMiniMaxCommand();
     });
     top.append(badge, removeBtn);
-
-    const thumbWrap = document.createElement('div');
-    thumbWrap.className = 'image-thumb-wrap';
-    const img = document.createElement('img');
-    img.src = getImagePreviewUrl(file);
-    img.alt = file.name;
-    thumbWrap.appendChild(img);
+    card.append(top);
+    if (type === 'image') {
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'image-thumb-wrap';
+      const img = document.createElement('img');
+      img.src = getImagePreviewUrl(file);
+      img.alt = file.name;
+      thumbWrap.appendChild(img);
+      card.append(thumbWrap);
+    }
 
     const foot = document.createElement('div');
-    foot.className = 'image-card-foot';
+    foot.className = 'reference-card-foot';
     const nameEl = document.createElement('div');
-    nameEl.className = 'image-card-name';
+    nameEl.className = 'reference-card-name';
     nameEl.textContent = file.name;
     nameEl.title = file.name;
 
     const meta = document.createElement('div');
-    meta.className = 'image-card-meta';
+    meta.className = 'reference-card-meta';
     const sizeEl = document.createElement('span');
     sizeEl.textContent = formatBytes(file.size);
     const moveGroup = document.createElement('div');
-    moveGroup.className = 'image-move-group';
-
-    const leftBtn = document.createElement('button');
-    leftBtn.type = 'button';
-    leftBtn.className = 'image-move-btn';
-    leftBtn.textContent = '←';
-    leftBtn.title = 'Đưa lên trước';
-    leftBtn.disabled = index === 0;
-    leftBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (index === 0) return;
-      [selectedImages[index - 1], selectedImages[index]] = [selectedImages[index], selectedImages[index - 1]];
-      syncImageInputFiles();
-      renderImagePreviews();
-    });
-
-    const rightBtn = document.createElement('button');
-    rightBtn.type = 'button';
-    rightBtn.className = 'image-move-btn';
-    rightBtn.textContent = '→';
-    rightBtn.title = 'Đưa ra sau';
-    rightBtn.disabled = index === selectedImages.length - 1;
-    rightBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (index >= selectedImages.length - 1) return;
-      [selectedImages[index], selectedImages[index + 1]] = [selectedImages[index + 1], selectedImages[index]];
-      syncImageInputFiles();
-      renderImagePreviews();
-    });
-
-    moveGroup.append(leftBtn, rightBtn);
+    moveGroup.className = 'reference-move-group';
+    for (const [offset, arrow, title] of [[-1, '←', 'Đưa lên trước'], [1, '→', 'Đưa ra sau']]) {
+      const destination = index + offset;
+      const moveBtn = document.createElement('button');
+      moveBtn.type = 'button';
+      moveBtn.className = 'reference-move-btn';
+      moveBtn.textContent = arrow;
+      moveBtn.title = title;
+      moveBtn.setAttribute('aria-label', `${title} ${file.name}`);
+      moveBtn.disabled = destination < 0 || destination >= files.length;
+      moveBtn.addEventListener('click', () => {
+        [files[index], files[destination]] = [files[destination], files[index]];
+        renderReferencePreviews(picker);
+      });
+      moveGroup.append(moveBtn);
+    }
     meta.append(sizeEl, moveGroup);
     foot.append(nameEl, meta);
-    card.append(top, thumbWrap, foot);
-    imagePreviewGrid.appendChild(card);
+    card.append(foot);
+    grid.appendChild(card);
   });
 }
 
-function addSelectedImages(files) {
-  const incoming = [...files].filter((file) => (
-    file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)
-  ));
-  if (!incoming.length) return;
-  for (const file of incoming) {
-    if (selectedImages.length >= 10) break;
-    selectedImages.push(file);
-  }
-  syncImageInputFiles();
-  renderImagePreviews();
-  syncMiniMaxCommand();
-}
+for (const picker of referencePickers) {
+  const { input, zone, files, extensions } = picker;
+  const { type } = zone.dataset;
+  const addFiles = (incoming, filterByType) => {
+    for (const file of incoming) {
+      if (type === 'image' && files.length >= 10) break;
+      if (filterByType && !file.type.startsWith(`${type}/`) && !extensions.test(file.name)) continue;
+      files.push(file);
+    }
+    renderReferencePreviews(picker);
+    syncMiniMaxCommand();
+  };
+  input.addEventListener('change', () => {
+    addFiles(input.files, type === 'image');
+    input.value = '';
+  });
+  zone.querySelector('.reference-add-btn').addEventListener('click', () => input.click());
+  zone.querySelector('.reference-clear-btn').addEventListener('click', () => {
+    if (type === 'image') files.forEach(releaseImagePreviewUrl);
+    files.length = 0;
+    renderReferencePreviews(picker);
+    syncMiniMaxCommand();
+  });
 
-function openImagePicker() {
-  if (imageInput.disabled) return;
-  imageInput.value = '';
-  imageInput.click();
-}
-
-imageInput.addEventListener('change', () => {
-  addSelectedImages(imageInput.files);
-});
-
-imageAddButton?.addEventListener('click', (event) => {
-  event.stopPropagation();
-  openImagePicker();
-});
-
-imageClearButton?.addEventListener('click', (event) => {
-  event.stopPropagation();
-  while (selectedImages.length) releaseImagePreviewUrl(selectedImages.pop());
-  imageInput.value = '';
-  syncImageInputFiles();
-  renderImagePreviews();
-  syncMiniMaxCommand();
-});
-
-imageDropTrigger?.addEventListener('click', openImagePicker);
-
-imageDropTrigger?.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' || event.key === ' ') {
-    event.preventDefault();
-    openImagePicker();
-  }
-});
-
-if (imageZone) {
   for (const eventName of ['dragenter', 'dragover']) {
-    imageZone.addEventListener(eventName, (event) => {
+    zone.addEventListener(eventName, (event) => {
       event.preventDefault();
-      imageZone.classList.add('drag');
+      zone.classList.add('drag');
     });
   }
-  imageZone.addEventListener('dragleave', (event) => {
-    if (!imageZone.contains(event.relatedTarget)) imageZone.classList.remove('drag');
+  zone.addEventListener('dragleave', (event) => {
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove('drag');
   });
-  imageZone.addEventListener('drop', (event) => {
+  zone.addEventListener('drop', (event) => {
     event.preventDefault();
-    imageZone.classList.remove('drag');
-    if (!imageInput.disabled && event.dataTransfer?.files?.length) {
-      addSelectedImages(event.dataTransfer.files);
+    zone.classList.remove('drag');
+    if (!input.disabled && event.dataTransfer?.files.length) {
+      addFiles(event.dataTransfer.files, true);
     }
   });
-}
-
-function renderSelected(input) {
-  const list = input.closest('.dropzone').querySelector('.file-list');
-  if (!list) return;
-  list.innerHTML = [...input.files].map((file) => `<span>${escapeHtml(file.name)} · ${formatBytes(file.size)}</span>`).join('');
 }
 
 document.querySelectorAll('[data-token]').forEach((button) => button.addEventListener('click', () => {
@@ -756,8 +701,8 @@ testButton.addEventListener('click', async () => {
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const images = imageInput.disabled ? 0 : selectedImages.length;
-  const videos = videoInput.disabled ? 0 : videoInput.files.length;
-  const audios = !audioInput || audioInput.disabled ? 0 : audioInput.files.length;
+  const videos = videoInput.disabled ? 0 : selectedVideos.length;
+  const audios = audioInput.disabled ? 0 : selectedAudios.length;
   const promptText = form.elements.prompt.value.trim();
   const installOnly = installOnlyPresets.includes(modelPreset.value);
   const isMiniMaxRun = minimaxH3RunPresets.includes(modelPreset.value);
@@ -791,18 +736,10 @@ form.addEventListener('submit', async (event) => {
   resetConsole();
   try {
     const data = new FormData(form);
-    data.delete('images');
-    if (modelPreset.value === 'scail2_full_install' || minimaxH3InstallPresets.includes(modelPreset.value)) {
-      data.delete('videos');
-      data.delete('audios');
-    } else if (isMiniMaxRun && !isMiniMaxRef2va) {
-      data.delete('videos');
-      data.delete('audios');
-    } else if (!isMiniMaxRef2va) {
-      data.delete('audios');
-    }
-    if (!imageInput.disabled) {
-      for (const file of selectedImages) data.append('images', file);
+    for (const { input, files } of referencePickers) {
+      data.delete(input.name);
+      if (input.disabled || (input === videoInput && modelPreset.value === 'scail2_full_install')) continue;
+      for (const file of files) data.append(input.name, file);
     }
     const response = await fetch('/api/jobs', { method: 'POST', body: data });
     const payload = await response.json();

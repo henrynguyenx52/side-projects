@@ -54,35 +54,57 @@
             </div><span class="limit">Tối đa 10 file / loại</span>
           </div>
           <div class="drop-grid">
-            <div class="dropzone image-dropzone" data-type="image" id="image-dropzone">
-              <input name="images" type="file" accept="image/*" multiple />
-              <div class="image-drop-head" id="image-drop-trigger" role="button" tabindex="0">
-                <span class="drop-icon image-icon"></span>
-                <div class="image-drop-copy">
-                  <strong>Ảnh reference</strong>
-                  <small>PNG, JPG, WEBP…</small>
-                </div>
-                <div class="image-drop-actions">
-                  <button type="button" class="button secondary image-add-btn" id="image-add-btn">+ Thêm ảnh</button>
-                  <button type="button" class="image-clear-btn hidden" id="image-clear-btn">Xoá tất cả</button>
+            <div class="dropzone" data-type="image" id="image-dropzone">
+              <input id="reference-images" name="images" type="file" accept="image/*" multiple />
+              <div class="reference-drop-head">
+                <label class="reference-drop-label" for="reference-images">
+                  <span class="drop-icon image-icon"></span>
+                  <span class="reference-drop-copy">
+                    <strong>Ảnh reference</strong>
+                    <small>PNG, JPG, WEBP…</small>
+                  </span>
+                </label>
+                <div class="reference-drop-actions">
+                  <button type="button" class="button secondary reference-add-btn" id="image-add-btn">+ Thêm ảnh</button>
+                  <button type="button" class="reference-clear-btn hidden" id="image-clear-btn" aria-label="Xoá tất cả ảnh">Xoá tất cả</button>
                 </div>
               </div>
-              <div class="image-preview-grid hidden" id="image-preview-grid"></div>
+              <div class="reference-preview-grid hidden" id="image-preview-grid"></div>
             </div>
-            <label class="dropzone" data-type="video">
-              <input name="videos" type="file" accept="video/*" multiple />
-              <span class="drop-icon video-icon"></span>
-              <strong>Video reference</strong>
-              <small>MP4, MOV, WEBM…</small>
-              <div class="file-list"></div>
-            </label>
-            <label class="dropzone hidden" data-type="audio">
-              <input name="audios" type="file" accept="audio/*" multiple disabled />
-              <span class="drop-icon audio-icon"></span>
-              <strong>Audio tham chiếu (tối đa 3)</strong>
-              <small>WAV, MP3, M4A · &lt;Audio 1&gt;…</small>
-              <div class="file-list"></div>
-            </label>
+            <div class="dropzone" data-type="video">
+              <input id="reference-videos" name="videos" type="file" accept="video/*" multiple />
+              <div class="reference-drop-head">
+                <label class="reference-drop-label" for="reference-videos">
+                  <span class="drop-icon video-icon"></span>
+                  <span class="reference-drop-copy">
+                    <strong>Video reference</strong>
+                    <small>MP4, MOV, WEBM…</small>
+                  </span>
+                </label>
+                <div class="reference-drop-actions">
+                  <button type="button" class="button secondary reference-add-btn">+ Thêm video</button>
+                  <button type="button" class="reference-clear-btn hidden" aria-label="Xoá tất cả video">Xoá tất cả</button>
+                </div>
+              </div>
+              <div class="reference-preview-grid hidden"></div>
+            </div>
+            <div class="dropzone hidden" data-type="audio">
+              <input id="reference-audios" name="audios" type="file" accept="audio/*" multiple disabled />
+              <div class="reference-drop-head">
+                <label class="reference-drop-label" for="reference-audios">
+                  <span class="drop-icon audio-icon"></span>
+                  <span class="reference-drop-copy">
+                    <strong>Audio tham chiếu (tối đa 3)</strong>
+                    <small>WAV, MP3, M4A · Thứ tự = &lt;Audio 1&gt;, &lt;Audio 2&gt;… trong Prompt</small>
+                  </span>
+                </label>
+                <div class="reference-drop-actions">
+                  <button type="button" class="button secondary reference-add-btn">+ Thêm audio</button>
+                  <button type="button" class="reference-clear-btn hidden" aria-label="Xoá tất cả audio">Xoá tất cả</button>
+                </div>
+              </div>
+              <div class="reference-preview-grid hidden"></div>
+            </div>
           </div>
         </section>
 
@@ -371,6 +393,10 @@
           </div>
           <label class="field"><span>Remote workspace</span><input name="remoteBase" value="/workspace/gpu-jobs"
               required /></label>
+          <label class="aigc-option hidden" id="minimax-skip-setup-wrap">
+            <input type="checkbox" name="skipSetup" value="true" disabled />
+            <span><strong>Chạy thẳng (bỏ qua setup)</strong><small>Dùng khi GPU hiện tại đã cài đủ ComfyUI và model cho preset này.</small></span>
+          </label>
           <label class="field command-field" id="model-command-field">
             <span>Command</span>
             <textarea name="command" rows="5" spellcheck="false"

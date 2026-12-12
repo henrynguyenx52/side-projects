@@ -506,7 +506,7 @@ function localJobOutputDir(id) {
   return path.join(outputRoot, id.slice(0, 'dd-mm-yyyy'.length), id);
 }
 
-function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set() }) {
+function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set() }) {
   const id = createUniqueTimestampId(
     (candidate) => jobs.has(candidate)
       || fs.existsSync(localJobOutputDir(candidate))
@@ -522,6 +522,7 @@ function createJobRecord({ ssh, remoteBase, preset, cleanAigc, commandTemplate, 
     remoteJobDir: `${remoteBase}/${id}`,
     preset,
     cleanAigc: Boolean(cleanAigc),
+    skipSetup,
     commandTemplate,
     prompt: prompt || '',
     prop: prop || '',
@@ -760,6 +761,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       remoteBase,
       preset,
       cleanAigc: req.body?.cleanAigc === true || req.body?.cleanAigc === 'true',
+      skipSetup: req.body?.skipSetup === true || req.body?.skipSetup === 'true',
       commandTemplate,
       prompt,
       files: uploaded,
@@ -881,6 +883,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       remoteBase,
       preset,
       cleanAigc: !standaloneCleaner && req.body.cleanAigc === 'true',
+      skipSetup: (isMiniMaxRun || isMiniMaxSwap) && req.body.skipSetup === 'true',
       commandTemplate,
       prompt: req.body.prompt || '',
       prop: req.body.prop || '',
@@ -914,9 +917,13 @@ async function runJob(job) {
     const lowWorkflowPath = path.resolve(rootDir, '..', lowWorkflowFilename);
     setStatus(job, 'connecting');
     log(job, `Native OpenSSH direct ${job.ssh.username}@${job.ssh.host}:${job.ssh.port} · WARP dùng system route`);
-    let connectError = '';
-    const connection = await execRemote(job.ssh, 'true', () => { }, (chunk) => { connectError += chunk; });
-    if (connection.code !== 0) throw new Error(connectError.trim() || `SSH exit ${connection.code}`);
+    if (job.skipSetup) {
+      log(job, 'Chạy thẳng MiniMax H3 · dùng môi trường GPU đã cài');
+    } else {
+      let connectError = '';
+      const connection = await execRemote(job.ssh, 'true', () => { }, (chunk) => { connectError += chunk; });
+      if (connection.code !== 0) throw new Error(connectError.trim() || `SSH exit ${connection.code}`);
+    }
 
     if (job.preset === 'rvm') {
       setStatus(job, 'preparing');
@@ -935,7 +942,7 @@ async function runJob(job) {
       log(job, 'Kiểm tra phiên NVIDIA cho RTX VSR');
       const check = await execRemote(job.ssh, 'command -v python3 && command -v nvidia-smi && nvidia-smi -L');
       if (check.code !== 0) throw new Error('RTX VSR cần Python 3 và GPU NVIDIA có driver hoạt động');
-    } else if (isScail2 || isMiniMaxH3) {
+    } else if (!job.skipSetup && (isScail2 || isMiniMaxH3)) {
       setStatus(job, 'preparing');
       const label = isMiniMaxH3 ? 'MiniMax H3/ComfyUI' : 'SCAIL2/ComfyUI';
       log(job, `Kiểm tra công cụ cài ${label} trên GPU`);
@@ -946,11 +953,14 @@ async function runJob(job) {
 
     const inputDir = `${job.remoteJobDir}/input`;
     const outputDir = `${job.remoteJobDir}/output`;
+    let mkdirError = '';
     const mkdir = await execRemote(
       job.ssh,
       `rm -rf ${shellQuote(inputDir)} ${shellQuote(outputDir)} && mkdir -p ${shellQuote(inputDir)} ${shellQuote(outputDir)}`,
+      undefined,
+      (chunk) => { mkdirError += chunk; },
     );
-    if (mkdir.code !== 0) throw new Error('Không tạo được remote job directory');
+    if (mkdir.code !== 0) throw new Error(mkdirError.trim() || 'Không tạo được remote job directory');
     const usedNames = new Set();
     const images = [];
     const videos = [];
@@ -1054,7 +1064,8 @@ async function runJob(job) {
     const remoteStartedAt = performance.now();
     setStatus(job, standaloneCleaner ? 'cleaning' : 'running');
     log(job, `${standaloneCleaner ? 'Xoá watermark AIGC' : 'Chạy model (detached trên GPU)'} trong ${job.remoteJobDir}`);
-    const result = await execRemoteJob(job, command, 'main');
+    const runCommand = job.skipSetup ? `export MINIMAX_H3_SKIP_SETUP=1\n${command}` : command;
+    const result = await execRemoteJob(job, runCommand, 'main');
     if (job.cancelled) return;
     if (result.code !== 0) {
       const task = standaloneCleaner ? 'Xoá watermark AIGC' : 'Model command';

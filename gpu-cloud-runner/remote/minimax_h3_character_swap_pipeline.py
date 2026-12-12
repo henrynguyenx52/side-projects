@@ -428,8 +428,8 @@ def parse_args():
 
 
 def main():
-    installer.reexec_with_torch_python_if_available()
     args = parse_args()
+    skip_setup = os.environ.get("MINIMAX_H3_SKIP_SETUP") == "1"
 
     if len(args.images) > 9:
         raise RuntimeError("MiniMax H3 Character Swap chỉ nhận tối đa 9 ảnh nhân vật")
@@ -462,6 +462,7 @@ def main():
             include_character_swap=True,
             task="ref2va",
             timings=timings,
+            skip_setup=skip_setup,
         )
 
     precision = summary["precision"]
@@ -570,6 +571,7 @@ def main():
 
         report = {
             "task": "character_swap",
+            "setup_skipped": skip_setup,
             "precision": precision,
             "sageattention": sage_enabled,
             "width": width,

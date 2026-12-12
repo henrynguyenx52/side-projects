@@ -255,18 +255,32 @@ def detect_system_ram_gib():
     return 0.0
 
 
-def detect_cuda_environment(python=sys.executable):
+def detect_cuda_environment(python=sys.executable, *, probe_sage=False):
     probe = """
-import json, torch
+from contextlib import redirect_stdout
+import json, sys, torch
 props = torch.cuda.get_device_properties(0) if torch.cuda.is_available() else None
-print(json.dumps({
+info = {
     "cuda": torch.version.cuda,
-    "capability": list(torch.cuda.get_device_capability()) if torch.cuda.is_available() else [0, 0],
+    "capability": list(torch.cuda.get_device_capability()) if props else [0, 0],
     "gpu_name": props.name if props else "",
     "vram_gib": round(props.total_memory / (1024 ** 3), 2) if props else 0.0,
-}))
+}
+if len(sys.argv) > 1:
+    info["sageattention"] = False
+    if info["capability"] >= [8, 0]:
+        try:
+            with redirect_stdout(sys.stderr):
+                from sageattention import sageattn
+            info["sageattention"] = callable(sageattn)
+        except (ImportError, OSError, RuntimeError):
+            pass
+print(json.dumps(info))
 """
-    result = subprocess.run([python, "-c", probe], check=True, capture_output=True, text=True, timeout=30)
+    command = [python, "-c", probe]
+    if probe_sage:
+        command.append("probe-sage")
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
     return json.loads(result.stdout)
 
 
@@ -1052,6 +1066,53 @@ def _finish_python_and_sage(comfyui, timings, include_codecopsd=False):
         return install_sageattention(sys.executable)
 
 
+def use_installed_setup(comfyui, precision, model_options):
+    hint = 'Tắt “Chạy thẳng (bỏ qua setup)” rồi chạy lại.'
+    emit_progress(43, "Dùng setup MiniMax H3 có sẵn")
+    include_codecopsd = model_options["include_codecopsd"]
+    if not environment_ready(comfyui, require_sparse_attention=include_codecopsd) or not shutil.which("ffprobe"):
+        raise RuntimeError(f"ComfyUI tại {comfyui} hoặc ffmpeg/ffprobe chưa sẵn sàng. {hint}")
+    codecopsd_node = comfyui / "custom_nodes" / "ComfyUI-CodecOPSD" / "nodes.py"
+    if include_codecopsd and not codecopsd_node.is_file():
+        raise RuntimeError(f"Thiếu node ComfyUI-CodecOPSD tại {codecopsd_node}. {hint}")
+
+    try:
+        cuda_info = detect_cuda_environment(sys.executable, probe_sage=True)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise RuntimeError(f"Không đọc được PyTorch CUDA từ {sys.executable}. {hint}") from error
+    if not cuda_info["gpu_name"]:
+        raise RuntimeError(f"PyTorch trong {sys.executable} chưa thấy GPU CUDA. {hint}")
+
+    resolved_precision = resolve_precision(precision, cuda_info["cuda"])
+    models = build_model_specs(resolved_precision, **model_options)
+    results = []
+    missing = []
+    for name, (directory, url) in models.items():
+        model = comfyui / "models" / directory / name
+        if not model_cached(model):
+            missing.append(f"{directory}/{name}")
+            continue
+        results.append({
+            "name": name,
+            "directory": directory,
+            "path": str(model),
+            "cache_path": str(model.resolve()) if model.is_symlink() else None,
+            "bytes": model.stat().st_size,
+            "state": "cached",
+            "url": url,
+        })
+    if missing:
+        raise RuntimeError(f"Thiếu model đã cài cho preset này trong {comfyui / 'models'}: {', '.join(missing)}. {hint}")
+
+    return {
+        "task": model_options["task"],
+        "precision": resolved_precision,
+        "cuda_info": cuda_info,
+        "sageattention": cuda_info["sageattention"],
+        "models": results,
+    }
+
+
 def install_all(
     comfyui,
     output_dir,
@@ -1064,7 +1125,18 @@ def install_all(
     include_codecopsd=False,
     task="fl2va",
     timings=None,
+    skip_setup=False,
 ):
+    model_options = dict(
+        include_turbo=include_turbo,
+        task=task,
+        include_realism=include_realism,
+        include_character_swap=include_character_swap,
+        turbo_steps=turbo_steps,
+        include_codecopsd=include_codecopsd,
+    )
+    if skip_setup:
+        return use_installed_setup(comfyui, precision, model_options)
     if timings is None:
         timings = {}
     reexec_with_torch_python_if_available()
@@ -1074,15 +1146,7 @@ def install_all(
         _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=include_codecopsd)
         cuda_info = detect_cuda_environment(sys.executable)
         resolved_precision = resolve_precision(precision, cuda_info.get("cuda"))
-        models = build_model_specs(
-            resolved_precision,
-            include_turbo=include_turbo,
-            task=task,
-            include_realism=include_realism,
-            include_character_swap=include_character_swap,
-            turbo_steps=turbo_steps,
-            include_codecopsd=include_codecopsd,
-        )
+        models = build_model_specs(resolved_precision, **model_options)
         print(
             f"GPU: {cuda_info.get('gpu_name')} ({cuda_info.get('vram_gib')} GiB VRAM) · "
             f"CUDA {cuda_info.get('cuda')} · Task: {task} · Precision: {resolved_precision} · "

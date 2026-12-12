@@ -207,6 +207,48 @@ class MiniMaxH3InstallerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Không đủ dung lượng"):
                     INSTALLER.install_all(comfy, out, task="all", precision="auto")
 
+    def test_skip_setup_uses_only_installed_models_for_the_selected_preset(self):
+        cuda_info = {"cuda": "13.0", "gpu_name": "L4", "vram_gib": 22.0, "sageattention": True}
+        options = {"task": "ref2va", "include_codecopsd": True, "include_turbo": False}
+        specs = INSTALLER.build_model_specs("int8", **options)
+        with tempfile.TemporaryDirectory() as directory:
+            comfy = Path(directory) / "ComfyUI"
+            files = (
+                "main.py",
+                "comfy_extras/nodes_minimax_h3.py",
+                "comfy_extras/nodes_sparse_attention.py",
+                "custom_nodes/ComfyUI-CodecOPSD/nodes.py",
+            )
+            for filename in files:
+                target = comfy / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            for name, (folder, _url) in specs.items():
+                target = comfy / "models" / folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("wb") as file:
+                    file.truncate(2 * 2**20)
+
+            with patch.object(INSTALLER, "detect_cuda_environment", return_value=cuda_info) as detect, patch.object(
+                INSTALLER.shutil, "which", return_value="/usr/bin/ffmpeg"
+            ), patch.multiple(
+                INSTALLER,
+                _prepare_runtime_and_repo=lambda *_args, **_kwargs: self.fail("should skip setup"),
+                _finish_python_and_sage=lambda *_args, **_kwargs: self.fail("should skip dependency installation"),
+                check_model_disk_space=lambda *_args: self.fail("should skip disk space estimates"),
+                download_models=lambda *_args: self.fail("should skip model downloads"),
+            ):
+                summary = INSTALLER.install_all(comfy, Path(directory) / "out", skip_setup=True, **options)
+                self.assertEqual(summary["precision"], "int8")
+                self.assertTrue(summary["sageattention"])
+                self.assertEqual({model["name"] for model in summary["models"]}, set(specs))
+                detect.assert_called_once_with(sys.executable, probe_sage=True)
+
+                partial = comfy / "models/loras" / f"{INSTALLER.CODECOPSD_LORA_NAME}.part"
+                partial.touch()
+                with self.assertRaisesRegex(RuntimeError, f"{INSTALLER.CODECOPSD_LORA_NAME}.*Tắt .*Chạy thẳng"):
+                    INSTALLER.install_all(comfy, Path(directory) / "out", skip_setup=True, **options)
+
     def test_disk_check_ignores_cached_models_and_checks_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

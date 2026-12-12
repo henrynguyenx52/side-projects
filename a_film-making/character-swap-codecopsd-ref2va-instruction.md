@@ -50,11 +50,10 @@ Because `CodecOPSDRef2VAEncode` encodes the full raw RGB frames of `<Video 1>` (
 
 ### `<Picture 2>` (Outfit Reference)
 - Use a **visually distinct outfit** from the original clothing in `<Video 1>`. Passing a catalog sheet of the same outfit worn in `<Video 1>` reinforces the original performer and blocks face/body replacement.
-- Verify the prompt's outfit description matches the actual image in `<Picture 2>` (never reuse an old prompt after swapping `<Picture 2>`).
+- If the user requests an outfit description, verify it against `<Picture 2>`.
 
 ### `<Picture 3>` (Background Reference)
 - Match orientation to the output video (portrait `9:16` background for `768×1344`).
-- Identify **4–6 concrete, visible physical landmarks** in `<Picture 3>` (walls, lighting fixtures, furniture, doors, floor pattern, exterior elements) to name explicitly in the prompt. Without concrete object anchors, `vlm_drop` + `codec_pruning` allow `<Video 1>`'s room to bleed back in once the subject steps away from the camera.
 
 ---
 
@@ -62,42 +61,32 @@ Because `CodecOPSDRef2VAEncode` encodes the full raw RGB frames of `<Video 1>` (
 
 Do **not** write free-form prose that opens with `"Preserve / Match <Video 1> frame by frame"` or ends with `"Match the camera angle and framing of <Video 1> throughout the clip"`. Always use the structured three-part schema (`subject_definitions`, `retention_analysis`, `detailed_description`):
 
+### Prompt-writing rules
+
+- In both `retention_analysis` and `detailed_description`, state that `<Subject 1>` replaces the original performer in `<Video 1>` and keeps the original actions and timing. Describe specific actions only if the user explicitly asks for them.
+- Define the subject and scene in one short sentence each using the picture tags. Let the images supply the visual details. Include descriptions of appearance, clothing, or background only when the user explicitly requests them, and use only details visible in the referenced image.
+- When the user asks for a prompt, return only the prompt. Include reference mappings, settings, or explanations only when requested.
+
 ### Template
 
 ```text
 subject_definitions:
-<Subject 1> is the woman with the face and [exact hair description] from <Picture 1>, wearing the [exact outfit description matching <Picture 2>].
-<Scene 1> is the [environment type] from <Picture 3>: [4-6 concrete visual landmarks, wall/floor materials, lighting sources, and background elements visible in <Picture 3>].
+<Subject 1> uses the face and hair from <Picture 1> and the outfit from <Picture 2>.
+<Scene 1> is the background from <Picture 3>.
 
 retention_analysis:
-<Video 1>: partially_preserved - keep only the subject's body proportions, choreography, hand gestures, facial expressions, and timing; completely discard the original [name unwanted elements from <Video 1>, e.g., kitchen, refrigerator, window, room] and lighting of <Video 1>.
+<Video 1>: partially_preserved - retain the original actions and timing. Replace the original performer with <Subject 1> and the original background with <Scene 1>.
 <Picture 1>: fully_preserved - face, skin tone, and hairstyle of <Subject 1> throughout every frame.
-<Picture 2>: fully_preserved - exact [short outfit label] outfit of <Subject 1> throughout every frame.
+<Picture 2>: fully_preserved - outfit of <Subject 1> throughout every frame.
 <Picture 3>: fully_preserved - fixed background <Scene 1> throughout the entire clip.
 
 detailed_description:
-[Shot 1] One continuous fixed-camera shot set entirely inside <Scene 1> from <Picture 3>. <Subject 1> performs the exact movements, hand gestures, and expressions from <Video 1> at the same timing while <Scene 1> remains completely static and locked behind her from the first frame to the last frame, with no trace of the original room from <Video 1>.
+[Shot 1] One continuous fixed-camera shot in <Scene 1>. <Subject 1> replaces the original performer in <Video 1> and follows the original actions and timing.
 ```
 
-### Verified Working Example ([10-12-2026-00-39](/Users/hungnguyen/Documents/side-projects/gpu-cloud-runner/outputs/10-12-2026/10-12-2026-00-39/minimax-h3-api-prompt.json))
+### Reference files from the verified run ([10-12-2026-00-39](/Users/hungnguyen/Documents/side-projects/gpu-cloud-runner/outputs/10-12-2026/10-12-2026-00-39/minimax-h3-api-prompt.json))
 
 - Inputs: `face.png` (`<Picture 1>`), `1.png` (`<Picture 2>`), `Modern_Herringbone_Living_Room_at_Night.png` (`<Picture 3>`), `snaptik.vn_7716226688916426005_ref_7s_24fps.mp4` (`<Video 1>`).
-- Prompt:
-
-```text
-subject_definitions:
-<Subject 1> is the woman with the face and long wavy brown hair from <Picture 1>, wearing the cream long-sleeve square-neck ribbed mini dress from <Picture 2>.
-<Scene 1> is the modern living room at night from <Picture 3>: dark vertical wood slat wall with warm vertical LED light strips on the left, white marble TV wall, white bear sculpture, floating dark console, herringbone wood floor, white ceiling, and black-framed sliding glass doors overlooking a glowing blue swimming pool outside in the dark night.
-
-retention_analysis:
-<Video 1>: partially_preserved - keep only the subject's body proportions, choreography, hand gestures, facial expressions, and timing; completely discard the original kitchen, refrigerator, window, and lighting of <Video 1>.
-<Picture 1>: fully_preserved - face, skin tone, and hairstyle of <Subject 1> throughout every frame.
-<Picture 2>: fully_preserved - exact cream knit dress outfit of <Subject 1> throughout every frame.
-<Picture 3>: fully_preserved - fixed background <Scene 1> throughout the entire clip.
-
-detailed_description:
-[Shot 1] One continuous fixed-camera shot set entirely inside <Scene 1> from <Picture 3>. <Subject 1> performs the exact movements, hand gestures, and expressions from <Video 1> at the same timing while <Scene 1> remains completely static and locked behind her from the first frame to the last frame, with no trace of the original room from <Video 1>.
-```
 
 ---
 
@@ -106,7 +95,7 @@ detailed_description:
 | Failure Mode | Symptom | Root Cause |
 |---|---|---|
 | Opening with long `<Video 1>` preservation rules | Video changes nothing (original person, outfit, and room stay) | Over-weighting `<Video 1>` before `<Picture 1..3>` are defined |
-| Generic background text (`"reproduce layout, colors, and lighting"`) + trailing `"Match framing of <Video 1>"` | Background holds for ~1s then snaps back to `<Video 1>`'s room | `<Video 1>` zooms/steps back at ~1s; lack of object anchors lets `<Video 1>` dominate pruned tokens |
+| Generic background text (`"reproduce layout, colors, and lighting"`) + trailing `"Match framing of <Video 1>"` | Background holds for ~1s then snaps back to `<Video 1>`'s room | The framing instruction reinforces the original room when `<Video 1>` zooms or steps back |
 | Stale prompt text after swapping `<Picture 2>` | Outfit stays original or ignores `<Picture 2>` | Text description contradicts `<Picture 2>` image tokens in Qwen3-VL |
 | Wrong output aspect ratio (e.g., `768×1024` for `9:16` video) | Subject drifts or turns unexpectedly | Canvas ratio mismatch against `<Video 1>` |
 | Calling `<Picture 3>` with only 2 images uploaded | Missing/hallucinated background | Tag index mismatch (`ref_images` 1-based indexing) |
@@ -117,7 +106,7 @@ detailed_description:
 
 Before submitting a job:
 1. Confirm exact index mapping: `<Picture 1>` = `ref_images[0]`, `<Picture 2>` = `ref_images[1]`, `<Picture 3>` = `ref_images[2]`, `<Video 1>` = `ref_videos[0]`.
-2. Verify every `<Picture N>` mentioned in the prompt exists in `ref_images`, and its text description matches the actual file.
+2. Verify every `<Picture N>` mentioned in the prompt exists in `ref_images` and is assigned the correct role.
 3. Verify output dimensions match `<Video 1>`'s aspect ratio (`768×1344` for `9:16`) and start with `124` frames (`5.17s`) to validate identity + background lock before rendering longer clips.
 
 If background bleed still occurs on a clip with large camera distance changes or extreme lighting contrast:
