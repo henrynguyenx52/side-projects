@@ -10,6 +10,11 @@ const progressStage = document.querySelector('#progress-stage');
 const progressEta = document.querySelector('#progress-eta');
 const jobId = document.querySelector('#job-id');
 const cancelJobButton = document.querySelector('#cancel-job');
+const cancelDialog = document.querySelector('#cancel-dialog');
+const cancelForm = document.querySelector('#cancel-form');
+const cancelBack = document.querySelector('#cancel-back');
+const cancelConfirm = document.querySelector('#cancel-confirm');
+const cancelMessage = document.querySelector('#cancel-message');
 const outputList = document.querySelector('#output-list');
 const outputCount = document.querySelector('#output-count');
 const runButton = form.querySelector('.run-button');
@@ -93,6 +98,7 @@ const installOnlyPresets = ['scail2_install', 'scail2_full_install', ...minimaxH
 let eventSource;
 let etaTicker;
 let activeJobSnapshot = null;
+let cancelTargetId = null;
 const seenLogs = new Set();
 const LAST_JOB_KEY = 'gpu-cloud-runner:lastJobId';
 const minimaxPythonSelector = 'PYTHON=""; for P in /venv/main/bin/python /opt/conda/bin/python python3; do if command -v "$P" >/dev/null 2>&1 && "$P" -c "import torch" 2>/dev/null; then PYTHON="$P"; break; fi; done; if [ -z "$PYTHON" ]; then if [ -x /venv/main/bin/python ]; then PYTHON=/venv/main/bin/python; else PYTHON=python3; fi; fi';
@@ -122,7 +128,7 @@ presetCommands.scail2_full_install = presetCommands.scail2_install + ' --install
 
 const statusMeta = {
   queued: ['Đang xếp hàng', 5], connecting: ['Đang kết nối', 12], preparing: ['Kiểm tra GPU', 20], uploading: ['Đang upload', 30],
-  running: ['Model đang chạy', 55], cleaning: ['Đang xoá watermark AIGC', 65], downloading: ['Đang tải kết quả', 85], completed: ['Hoàn tất', 100], failed: ['Thất bại', 100],
+  running: ['Model đang chạy', 55], cleaning: ['Đang xoá watermark AIGC', 65], downloading: ['Đang tải kết quả', 85], cancelling: ['Đang hủy job', 0], completed: ['Hoàn tất', 100], failed: ['Thất bại', 100],
 };
 
 function syncMiniMaxResolution(resolution) {
@@ -507,13 +513,45 @@ void (async () => {
   }
 })();
 
-cancelJobButton.addEventListener('click', async () => {
-  if (!activeJobSnapshot?.id) return;
-  cancelJobButton.disabled = true;
+cancelJobButton.addEventListener('click', () => {
+  const job = activeJobSnapshot;
+  cancelTargetId = job && (job.cancelCleanupPending || !['completed', 'failed'].includes(job.status)) ? job.id : null;
+  cancelMessage.classList.add('hidden');
+  cancelDialog.showModal();
+});
+
+cancelBack.addEventListener('click', () => cancelDialog.close());
+cancelDialog.addEventListener('cancel', (event) => {
+  if (cancelConfirm.disabled) event.preventDefault();
+});
+
+cancelForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (cancelConfirm.disabled) return;
+  cancelBack.disabled = true;
+  cancelConfirm.disabled = true;
+  cancelMessage.textContent = 'Đang dừng và kiểm tra các tiến trình trên GPU cloud…';
+  cancelMessage.classList.remove('hidden');
   try {
-    await fetch(`/api/jobs/${encodeURIComponent(activeJobSnapshot.id)}/cancel`, { method: 'POST' });
+    const response = await fetch('/api/jobs/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmed: true, jobId: cancelTargetId }),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error);
+    if (payload.job && payload.job.id === activeJobSnapshot?.id) setStatus(payload.job);
+    appendLog({
+      time: new Date().toISOString(),
+      stream: 'info',
+      message: 'Đã xác nhận GPU cloud không còn tiến trình job của GPU Cloud Runner.',
+    });
+    cancelDialog.close();
+  } catch (error) {
+    cancelMessage.textContent = error.message || 'Chưa xác nhận được trạng thái trên GPU cloud. Hãy thử lại.';
   } finally {
-    cancelJobButton.disabled = false;
+    cancelBack.disabled = false;
+    cancelConfirm.disabled = false;
   }
 });
 
@@ -760,7 +798,6 @@ function followJob(job) {
   const isDone = ['completed', 'failed'].includes(job.status);
   runButton.disabled = !isDone;
   runButton.querySelector('span').textContent = isDone ? 'Run another job' : 'Đang chạy trên GPU…';
-  cancelJobButton.classList.toggle('hidden', isDone);
   setStatus(job);
   if (isDone) return;
   eventSource = new EventSource(`/api/jobs/${job.id}/events`);
@@ -771,7 +808,6 @@ function followJob(job) {
       setStatus(message.job);
       if (['completed', 'failed'].includes(message.job.status)) {
         eventSource.close();
-        cancelJobButton.classList.add('hidden');
         runButton.disabled = false;
         runButton.querySelector('span').textContent = 'Run another job';
       }
@@ -804,7 +840,11 @@ function renderProgressMeta(job) {
     return;
   }
   if (job.status === 'failed') {
-    progressEta.textContent = 'Đã dừng';
+    progressEta.textContent = progress.stage === 'Cần thử hủy lại' ? 'Chưa xác nhận' : 'Đã dừng';
+    return;
+  }
+  if (job.status === 'cancelling') {
+    progressEta.textContent = 'Đang xác minh…';
     return;
   }
   if (typeof progress.etaSeconds === 'number') {
@@ -828,7 +868,7 @@ function syncEtaTicker(job) {
 
 function setStatus(job) {
   const [label] = statusMeta[job.status] || [job.status, 0];
-  statusLabel.textContent = label;
+  statusLabel.textContent = job.status === 'failed' ? job.progress?.stage || label : label;
   renderProgressMeta(job);
   syncEtaTicker(job);
   statusDot.className = `status-dot ${job.status === 'failed' ? 'error' : job.status === 'completed' ? 'done' : 'active'}`;

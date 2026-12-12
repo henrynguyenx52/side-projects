@@ -423,7 +423,7 @@
         <div class="console-head">
           <div><span class="status-dot idle" id="status-dot"></span><strong id="status-label">Chưa chạy</strong></div>
           <div class="console-actions">
-            <button type="button" class="cancel-job hidden" id="cancel-job">Huỷ job</button>
+            <button type="button" class="cancel-job" id="cancel-job">Hủy job</button>
             <span class="job-id" id="job-id">NO JOB</span>
           </div>
         </div>
@@ -444,6 +444,18 @@
       </aside>
     </form>
   </main>
+
+  <dialog class="cancel-dialog" id="cancel-dialog" aria-labelledby="cancel-title" aria-describedby="cancel-description">
+    <form id="cancel-form">
+      <h2 id="cancel-title">Hủy tất cả job trên GPU cloud?</h2>
+      <p id="cancel-description">Thao tác này dừng mọi job của GPU Cloud Runner trên máy chủ này, kể cả các tiến trình render vẫn chạy sau khi mất kết nối.</p>
+      <p class="cancel-message hidden" id="cancel-message" role="status"></p>
+      <div class="cancel-dialog-actions">
+        <button type="button" class="cancel-dialog-back" id="cancel-back" autofocus>Quay lại</button>
+        <button type="submit" class="cancel-dialog-confirm" id="cancel-confirm">Hủy tất cả job</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/app.js" type="module"></script>
 </body>

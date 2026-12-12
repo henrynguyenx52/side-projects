@@ -102,5 +102,24 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .console p { margin: 0 0 4px; overflow-wrap: anywhere; }.console .timestamp { color: #60665a; margin-right: 9px; }.console .stderr { color: #ff8a61; }.empty-console { color: #676c61; }
 .outputs { border-top: 1px solid #30342a; padding: 20px 22px 24px; }.outputs-head { display: flex; justify-content: space-between; margin-bottom: 14px; font-size: .75rem; }.outputs-head span { color: #818678; font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }.output-list { display: grid; gap: 8px; }.output-list p { margin: 0; color: #676c61; font: .7rem ui-monospace, "SFMono-Regular", Consolas, monospace; }.output-file { display: flex; justify-content: space-between; align-items: center; color: #e9eadf; text-decoration: none; padding: 10px 12px; border: 1px solid #353a2f; font: .7rem ui-monospace, "SFMono-Regular", Consolas, monospace; }.output-file:hover { border-color: var(--acid); }.output-file span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.output-file span:last-child { color: #818678; margin-left: 12px; }
 .hidden { display: none !important; }
+.cancel-dialog {
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 24px;
+  color: var(--ink);
+  background: var(--paper);
+  box-shadow: 0 22px 60px rgba(23, 25, 19, .28);
+}
+.cancel-dialog::backdrop { background: rgba(20, 23, 16, .66); }
+.cancel-dialog h2 { margin: 0 0 10px; font-size: 1.2rem; }
+.cancel-dialog p { margin: 0 0 18px; font-size: .88rem; line-height: 1.5; }
+.cancel-dialog .cancel-message { padding: 10px; background: #f5e3d9; border-radius: 6px; overflow-wrap: anywhere; }
+.cancel-dialog-actions { display: flex; justify-content: end; gap: 8px; flex-wrap: wrap; }
+.cancel-dialog-actions button { padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; font-weight: 600; cursor: pointer; }
+.cancel-dialog-actions button:disabled { opacity: .55; cursor: wait; }
+.cancel-dialog-back { background: var(--panel); }
+.cancel-dialog-actions .cancel-dialog-confirm { color: white; background: #a3361b; border-color: #a3361b; }
 @media (max-width: 960px) { .workspace { grid-template-columns: 1fr; }.console-panel { position: static; min-height: 600px; }.hero { margin-bottom: 48px; } }
 @media (max-width: 620px) { main { padding: 48px 16px 64px; }.topbar { padding: 0 16px; }.local-badge { display: none; }.panel { padding: 22px 18px; }.grid.two { grid-template-columns: 1fr 90px; }.field.wide { grid-column: span 1; }.field.small { grid-column: 2; grid-row: 1; }.drop-grid { grid-template-columns: 1fr; }.panel-heading { align-items: flex-start; }.limit { display: none; } h1 { font-size: 3.25rem; } }

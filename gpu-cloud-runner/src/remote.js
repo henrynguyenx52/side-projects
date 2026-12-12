@@ -346,6 +346,7 @@ export function buildDetachedLaunchCommand({ remoteJobDir, tag = 'main', command
     `  printf '%s\\n' "$status" > ${qExitTmp} && mv ${qExitTmp} ${qExit}`,
     '}',
     'trap write_exit EXIT',
+    `export GPU_CLOUD_RUNNER_JOB_DIR=${qDir}`,
     String(command || ''),
     '',
   ].join('\n');
@@ -353,6 +354,7 @@ export function buildDetachedLaunchCommand({ remoteJobDir, tag = 'main', command
 
   const launchCommand = [
     `mkdir -p ${qDir}`,
+    `cd ${qDir}`,
     `rm -f ${qExit} ${qPid}`,
     `: > ${qLog}`,
     `printf '%s' ${shellQuote(encoded)} | (base64 -d 2>/dev/null || base64 -D) > ${qScript}`,
@@ -395,18 +397,6 @@ export function buildDetachedFollowCommand({ logFile, pidFile, exitFile, byteOff
 export function buildDetachedTailCommand({ logFile, byteOffset = 0 }) {
   const startByte = Math.max(0, Math.floor(Number(byteOffset) || 0)) + 1;
   return `tail -c +${startByte} ${shellQuote(logFile)} 2>/dev/null || true`;
-}
-
-export function buildDetachedStopCommand({ pidFile }) {
-  const qPid = shellQuote(pidFile);
-  return [
-    `if [ -f ${qPid} ]; then`,
-    `  RPID=$(cat ${qPid} 2>/dev/null || true)`,
-    '  if [ -n "$RPID" ]; then',
-    '    kill -TERM -- -"$RPID" 2>/dev/null || kill -TERM "$RPID" 2>/dev/null || true',
-    '  fi',
-    'fi',
-  ].join('\n');
 }
 
 export function isTransientSshFailure(code, stderr = '') {

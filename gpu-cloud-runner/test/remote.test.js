@@ -7,7 +7,6 @@ import path from 'node:path';
 import {
   buildDetachedFollowCommand,
   buildDetachedLaunchCommand,
-  buildDetachedStopCommand,
   buildDetachedTailCommand,
   buildMiniMaxH3CommandTemplate,
   createLineReader,
@@ -198,13 +197,13 @@ test('isTransientSshFailure detects SSH 255 and connection reset messages', () =
   assert.equal(isTransientSshFailure(2, 'No such file or directory'), false);
 });
 
-test('detached launch, follow, tail, and stop commands execute cleanly in bash', async () => {
+test('detached launch marks workers and follow captures logs and exit status', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'gpu-runner-detached-'));
   try {
     const detached = buildDetachedLaunchCommand({
       remoteJobDir: dir,
       tag: 'main',
-      command: "printf 'line1\\n'; sleep 0.2; printf 'line2\\n'",
+      command: `test "$GPU_CLOUD_RUNNER_JOB_DIR" = ${shellQuote(dir)} || exit 1; printf 'line1\\n'; sleep 0.2; printf 'line2\\n'`,
     });
     execFileSync('bash', ['-c', detached.launchCommand]);
     const followOut = execFileSync('bash', ['-c', buildDetachedFollowCommand({
@@ -235,7 +234,6 @@ test('detached launch, follow, tail, and stop commands execute cleanly in bash',
       byteOffset: 0,
     })]);
     assert.equal((await fsp.readFile(failing.exitFile, 'utf8')).trim(), '42');
-    assert.match(buildDetachedStopCommand({ pidFile: failing.pidFile }), /kill -TERM/);
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
