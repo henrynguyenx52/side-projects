@@ -60,6 +60,7 @@ const relayvsrUpscalePipelinePath = path.join(rootDir, 'remote', 'relayvsr_upsca
 const rtxVsrUpscalePipelinePath = path.join(rootDir, 'remote', 'rtx_vsr_upscale_pipeline.py');
 const h3FaceRefinePlusPipelinePath = path.join(rootDir, 'remote', 'h3_facerefine_plus_pipeline.py');
 const faceFusionHyperSwapPipelinePath = path.join(rootDir, 'remote', 'facefusion_hyperswap_pipeline.py');
+const h3FaceRestorePipelinePath = path.join(rootDir, 'remote', 'h3_face_restore_pipeline.py');
 const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
 const minimaxH3Ref2vaPresets = [
   'minimax_h3_ref2va',
@@ -73,6 +74,7 @@ const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
 const seedvr2Presets = ['seedvr2_upscale'];
 const flashvsrPresets = ['flashvsr_upscale'];
 const relayvsrPresets = ['relayvsr_x2_int8_convrot', 'relayvsr_x2_original'];
+const h3FaceRestorePresets = ['h3_face_restore'];
 const rtxVsrPreset = 'rtx_vsr_upscale';
 const h3FaceRefinePlusPresets = ['h3_facerefine_plus'];
 const faceFusionPreset = 'facefusion_hyperswap';
@@ -835,6 +837,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       ...seedvr2Presets,
       ...flashvsrPresets,
       ...relayvsrPresets,
+      ...h3FaceRestorePresets,
       rtxVsrPreset,
       ...h3FaceRefinePlusPresets,
       faceFusionPreset,
@@ -859,6 +862,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     const isRelayvsr = relayvsrPresets.includes(preset);
     const isH3FaceRefinePlus = h3FaceRefinePlusPresets.includes(preset);
     const isFaceFusion = preset === faceFusionPreset;
+    const isH3FaceRestore = h3FaceRestorePresets.includes(preset);
     if (!uploaded.length && !installOnly && !isMiniMaxRun) throw new Error('Cần chọn ít nhất một ảnh hoặc video reference');
     if (uploaded.length && (preset === 'scail2_full_install' || minimaxH3InstallPresets.includes(preset))) {
       throw new Error('Preset chỉ cài đặt không nhận ảnh hoặc video');
@@ -872,6 +876,9 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     }
     if (isRelayvsr && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || req.files?.images?.length || req.files?.audios?.length)) {
       throw new Error('RelayVSR X2 chỉ nhận từ 1 đến 10 video');
+    }
+    if (isH3FaceRestore && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length > 1 || req.files?.audios?.length)) {
+      throw new Error('H3 Face Restore chỉ nhận từ 1 đến 10 video và tối đa 1 ảnh khuôn mặt tham chiếu (tuỳ chọn)');
     }
     if (preset === rtxVsrPreset && (!req.files?.videos?.length || req.files?.images?.length || req.files?.audios?.length)) {
       throw new Error('NVIDIA RTX VSR chỉ nhận từ 1 đến 10 video');
@@ -951,7 +958,7 @@ async function runJob(job) {
   const isScail2 = [...scail2InstallPresets, ...scail2RunPresets].includes(job.preset);
   const isRtxVsr = job.preset === rtxVsrPreset;
   const isFaceFusion = job.preset === faceFusionPreset;
-  const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRefinePlusPresets].includes(job.preset);
+  const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRestorePresets, ...h3FaceRefinePlusPresets].includes(job.preset);
   const uploadToJob = (localPath, remotePath) => uploadFile(job.ssh, localPath, remotePath, job);
   try {
     const scail2Full = ['scail2_full', 'scail2_full_install'].includes(job.preset);
@@ -1085,6 +1092,12 @@ async function runJob(job) {
       await uploadToJob(relayvsrUpscalePipelinePath, runner);
       await uploadToJob(minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
       await uploadToJob(minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
+    } else if (h3FaceRestorePresets.includes(job.preset)) {
+      runner = `${job.remoteJobDir}/h3_face_restore_pipeline.py`;
+      log(job, 'Upload pipeline và installer H3 Face Restore (VOSR2) bằng native SCP');
+      await uploadToJob(h3FaceRestorePipelinePath, runner);
+      await uploadToJob(minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
+      await uploadToJob(minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
     } else if (isRtxVsr) {
       runner = `${job.remoteJobDir}/rtx_vsr_upscale_pipeline.py`;
       log(job, 'Upload worker NVIDIA RTX VSR bằng native SCP');
@@ -1181,7 +1194,7 @@ async function runJob(job) {
   } catch (error) {
     if (job.cancelled) return;
     log(job, error.message, 'stderr');
-    if ((isRtxVsr || isFaceFusion || [...scail2RunPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRefinePlusPresets].includes(job.preset)) && job.ssh) {
+    if ((isRtxVsr || isFaceFusion || [...scail2RunPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRestorePresets, ...h3FaceRefinePlusPresets].includes(job.preset)) && job.ssh) {
       try {
         const transfer = await downloadDirectory(job.ssh, `${job.remoteJobDir}/output`, localDir, job);
         job.outputs = transfer.outputs;

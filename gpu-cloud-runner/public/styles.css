@@ -55,10 +55,12 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .drop-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .dropzone { display: grid; gap: 14px; min-width: 0; border: 1px dashed #aeb1a4; background: #f9faf4; padding: 16px; transition: background .2s, border .2s; }
 .dropzone:hover, .dropzone.drag { background: rgba(201,244,59,.12); border-color: var(--acid-dark); }.dropzone input { display: none; }
+#image-dropzone:focus { outline: 2px solid var(--acid-dark); outline-offset: 2px; }
 .dropzone strong { font-size: .87rem; }.dropzone small { color: var(--muted); font-size: .72rem; }
 .drop-icon { width: 34px; height: 28px; display: block; position: relative; border: 1.5px solid var(--ink); }.image-icon:before { content: ""; position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--acid-dark); top: 5px; left: 6px; }.image-icon:after { content: ""; position: absolute; width: 20px; height: 14px; left: 6px; bottom: 1px; background: var(--ink); clip-path: polygon(0 100%, 40% 32%, 58% 61%, 75% 42%, 100% 100%); }.video-icon:after { content: ""; position: absolute; border-left: 10px solid var(--ink); border-top: 7px solid transparent; border-bottom: 7px solid transparent; left: 12px; top: 6px; }.audio-icon:before { content: ""; position: absolute; left: 8px; top: 9px; width: 3px; height: 8px; background: var(--ink); box-shadow: 6px -4px 0 0 var(--acid-dark), 12px 0 0 0 var(--ink); }
 .reference-drop-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.reference-drop-label { display: flex; align-items: center; gap: 14px; min-width: min(100%, 200px); flex: 1; cursor: pointer; }
+.reference-drop-label { display: flex; align-items: center; gap: 14px; min-width: min(100%, 200px); flex: 1; }
+label.reference-drop-label { cursor: pointer; }
 .reference-drop-label .drop-icon { flex-shrink: 0; }
 .reference-drop-copy { display: grid; gap: 3px; }
 .reference-drop-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

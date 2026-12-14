@@ -54,16 +54,18 @@
             </div><span class="limit">Tối đa 10 file / loại</span>
           </div>
           <div class="drop-grid">
-            <div class="dropzone" data-type="image" id="image-dropzone">
+            <div class="dropzone" data-type="image" id="image-dropzone" tabindex="0" role="group"
+              aria-labelledby="image-drop-title" aria-describedby="image-paste-hint">
               <input id="reference-images" name="images" type="file" accept="image/*" multiple />
               <div class="reference-drop-head">
-                <label class="reference-drop-label" for="reference-images">
+                <div class="reference-drop-label">
                   <span class="drop-icon image-icon"></span>
                   <span class="reference-drop-copy">
-                    <strong>Ảnh reference</strong>
+                    <strong id="image-drop-title">Ảnh reference</strong>
                     <small>PNG, JPG, WEBP…</small>
+                    <small id="image-paste-hint">Bấm vào vùng này rồi nhấn ⌘V hoặc Ctrl+V để dán ảnh.</small>
                   </span>
-                </label>
+                </div>
                 <div class="reference-drop-actions">
                   <button type="button" class="button secondary reference-add-btn" id="image-add-btn">+ Thêm ảnh</button>
                   <button type="button" class="reference-clear-btn hidden" id="image-clear-btn" aria-label="Xoá tất cả ảnh">Xoá tất cả</button>
@@ -145,6 +147,7 @@
               <option value="flashvsr_upscale">FlashVSR v1.1 · Tiny Long + Audio (1–10 video)</option>
               <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot ComfyUI + Audio (1–10 video)</option>
               <option value="relayvsr_x2_original">RelayVSR X2 · Original BF16 LightX2V + Audio (1–10 video)</option>
+              <option value="h3_face_restore">H3 Face Restore · VOSR2 (Crop + VOSR2 + Stitch · 1–10 video)</option>
               <option value="rtx_vsr_upscale">NVIDIA RTX VSR · Upscale + Audio (1–10 video)</option>
               <option value="minimax_h3_install_all">MiniMax H3 (FL2VA + Ref2VA) · cài &amp; tải song song cả 2 bộ
               </option>
@@ -403,6 +406,66 @@
             <label class="aigc-option">
               <input type="checkbox" id="relayvsr-preserve-native" />
               <span><strong>Giữ thêm file Native 2x gốc</strong><small>Lưu riêng bản 2x khi có resize xuống 1080p/1440p.</small></span>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="h3-face-restore-options">
+            <label class="field">
+              <span>Crop &amp; VOSR2 Upscale</span>
+              <select id="h3-face-crop-profile">
+                <option value="256x2" selected>256 px × 2 → 512 px (Khuyên dùng · chuẩn VOSR2)</option>
+                <option value="128x4">128 px × 4 → 512 px (Mặt rất nhỏ ở xa)</option>
+                <option value="384x2">384 px × 2 → 768 px (Tiled 512 · trung/cận cảnh)</option>
+                <option value="512x2">512 px × 2 → 1024 px (Tiled 512 · tối đa, chậm hơn)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Tỉ lệ khung crop mặt (crop_factor)</span>
+              <select id="h3-face-crop-factor">
+                <option value="2.0">2.0× (Crop sát mặt · phóng to tối đa)</option>
+                <option value="2.5" selected>2.5× (Mặc định · mặt ~40% khung crop)</option>
+                <option value="3.0">3.0× (Thêm viền tóc / cổ)</option>
+                <option value="3.5">3.5× (Rộng · nhiều bối cảnh quanh mặt)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Ngưỡng detect mặt (confidence)</span>
+              <select id="h3-face-confidence">
+                <option value="0.25">0.25 (Bắt mặt xa/nghiêng tốt hơn)</option>
+                <option value="0.35" selected>0.35 (Mặc định)</option>
+                <option value="0.5">0.50 (Chặt · tránh bắt nhầm)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Chỉnh màu VOSR2</span>
+              <select id="h3-face-color-alignment">
+                <option value="wavelet" selected>Wavelet (Giữ màu &amp; nét da tự nhiên)</option>
+                <option value="adain">AdaIN</option>
+                <option value="none">Tắt</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Vùng ghép lại (H3FaceStitch)</span>
+              <select id="h3-face-paste-region">
+                <option value="face_only" selected>Face only (Mặc định · chỉ ghép vùng mặt)</option>
+                <option value="face_ellipse">Face ellipse (Hình oval mềm)</option>
+                <option value="full_crop">Full crop (Cả tóc &amp; viền crop)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Độ hoà trộn (blend)</span>
+              <select id="h3-face-blend">
+                <option value="1.0" selected>1.0 (100% nét VOSR2)</option>
+                <option value="0.85">0.85 (Giữ 15% da gốc)</option>
+                <option value="0.7">0.70 (Dịu nhẹ hơn)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Compute dtype (VOSR2)</span>
+              <select id="h3-face-dtype">
+                <option value="default" selected>Default (Tự động theo GPU)</option>
+                <option value="bf16">BF16</option>
+                <option value="fp16">FP16</option>
+              </select>
             </label>
           </div>
           <div class="minimax-options hidden" id="rtx-vsr-options">

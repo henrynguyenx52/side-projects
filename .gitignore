@@ -41,6 +41,9 @@ Muse-Studio-*.zip
 # Local app runtime / browser profiles (can be huge)
 muse-tool/data/
 
+# Local-only projects
+/VoiceStudio/
+
 # JS
 node_modules/
 

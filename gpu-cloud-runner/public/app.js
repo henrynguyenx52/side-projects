@@ -101,6 +101,14 @@ const ffEnhancerBlendWrap = document.querySelector('#ff-enhancer-blend-wrap');
 const ffEnhancerBlend = document.querySelector('#ff-enhancer-blend');
 const ffOccluderModel = document.querySelector('#ff-occluder-model');
 const ffMaskBlur = document.querySelector('#ff-mask-blur');
+const h3FaceRestoreOptions = document.querySelector('#h3-face-restore-options');
+const h3FaceCropProfile = document.querySelector('#h3-face-crop-profile');
+const h3FaceCropFactor = document.querySelector('#h3-face-crop-factor');
+const h3FaceConfidence = document.querySelector('#h3-face-confidence');
+const h3FaceColorAlignment = document.querySelector('#h3-face-color-alignment');
+const h3FacePasteRegion = document.querySelector('#h3-face-paste-region');
+const h3FaceBlend = document.querySelector('#h3-face-blend');
+const h3FaceDtype = document.querySelector('#h3-face-dtype');
 const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
 const minimaxH3Ref2vaPresets = [
   'minimax_h3_ref2va',
@@ -116,6 +124,7 @@ const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
 const seedvr2Presets = ['seedvr2_upscale'];
 const flashvsrPresets = ['flashvsr_upscale'];
 const relayvsrPresets = ['relayvsr_x2_int8_convrot', 'relayvsr_x2_original'];
+const h3FaceRestorePresets = ['h3_face_restore'];
 const rtxVsrPreset = 'rtx_vsr_upscale';
 const h3FaceRefinePlusPresets = ['h3_facerefine_plus'];
 const faceFusionPreset = 'facefusion_hyperswap';
@@ -146,6 +155,7 @@ const presetCommands = {
   flashvsr_upscale: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --mode tiny-long --scale 4 --short-edge 1080 --output-dir {output_dir}`,
   relayvsr_x2_int8_convrot: `${minimaxPythonSelector}; "$PYTHON" {runner} --preset relayvsr_x2_int8_convrot --comfyui /workspace/ComfyUI --inputs {videos} --short-edge 0 --detail 1.0 --output-dir {output_dir}`,
   relayvsr_x2_original: `${minimaxPythonSelector}; "$PYTHON" {runner} --preset relayvsr_x2_original --comfyui /workspace/ComfyUI --lightx2v /workspace/LightX2V --inputs {videos} --short-edge 0 --offload auto --output-dir {output_dir}`,
+  h3_face_restore: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --crop-size 256 --vosr2-upscale 2 --crop-factor 2.5 --confidence 0.35 --color-alignment wavelet --paste-region face_only --blend 1.0 --vosr2-dtype default --output-dir {output_dir}`,
   [rtxVsrPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --inputs {videos} --output-dir {output_dir}`,
   h3_facerefine_plus: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --mode v1 --denoise 0.35 --canvas-size 512 --turbo-steps 4 --flow-lock --tone-match --inputs {videos} --identity-refs {images} --precision auto --output-dir {output_dir}`,
   [faceFusionPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} --swapper-model hyperswap_1a_256 --pixel-boost 512x512 --enhancer-model gfpgan_1.4 --enhancer-blend 45 --occluder-model xseg_1 --mask-blur 0.35 --output-dir {output_dir}`,
@@ -402,6 +412,19 @@ function syncFaceFusionCommand() {
   form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} --swapper-model ${swapper} --pixel-boost ${boost} --enhancer-model ${enhancer} --enhancer-blend ${blend} --occluder-model ${occluder} --mask-blur ${blur} --output-dir {output_dir}`;
 }
 
+function syncH3FaceRestoreCommand() {
+  if (!h3FaceRestorePresets.includes(modelPreset.value)) return;
+  const [cropSize, vosr2Upscale] = (h3FaceCropProfile?.value || '256x2').split('x');
+  const cropFactor = h3FaceCropFactor?.value || '2.5';
+  const confidence = h3FaceConfidence?.value || '0.35';
+  const colorAlignment = h3FaceColorAlignment?.value || 'wavelet';
+  const pasteRegion = h3FacePasteRegion?.value || 'face_only';
+  const blend = h3FaceBlend?.value || '1.0';
+  const dtype = h3FaceDtype?.value || 'default';
+  const identityFlag = selectedImages.length > 0 ? ' --identity-image {images}' : '';
+  form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos}${identityFlag} --crop-size ${cropSize} --vosr2-upscale ${vosr2Upscale} --crop-factor ${cropFactor} --confidence ${confidence} --color-alignment ${colorAlignment} --paste-region ${pasteRegion} --blend ${blend} --vosr2-dtype ${dtype} --output-dir {output_dir}`;
+}
+
 function updatePreset() {
   const preset = modelPreset.value;
   const isMiniMaxRun = minimaxH3RunPresets.includes(preset);
@@ -411,6 +434,7 @@ function updatePreset() {
   const isSeedvr2 = seedvr2Presets.includes(preset);
   const isFlashvsr = flashvsrPresets.includes(preset);
   const isRelayvsr = relayvsrPresets.includes(preset);
+  const isH3FaceRestore = h3FaceRestorePresets.includes(preset);
   const isRtxVsr = preset === rtxVsrPreset;
   const isH3FaceRefinePlus = h3FaceRefinePlusPresets.includes(preset);
   const isFaceFusion = preset === faceFusionPreset;
@@ -450,6 +474,8 @@ function updatePreset() {
   relayvsrDetailWrap?.classList.toggle('hidden', preset !== 'relayvsr_x2_int8_convrot');
   relayvsrOffloadWrap?.classList.toggle('hidden', preset !== 'relayvsr_x2_original');
   if (isRelayvsr) syncRelayvsrCommand();
+  h3FaceRestoreOptions?.classList.toggle('hidden', !isH3FaceRestore);
+  if (isH3FaceRestore) syncH3FaceRestoreCommand();
   rtxVsrOptions.classList.toggle('hidden', !isRtxVsr);
   if (isRtxVsr) syncRtxVsrCommand();
   h3frPlusOptions?.classList.toggle('hidden', !isH3FaceRefinePlus);
@@ -463,50 +489,58 @@ function updatePreset() {
     ? 'Ảnh chân dung nguồn (1–3 ảnh rõ mặt)'
     : isH3FaceRefinePlus
       ? 'Ảnh chân dung tham chiếu (1–3 ảnh · <Picture 1>..3)'
-      : isMiniMaxSwap
-        ? 'Ảnh nhân vật (<Picture 1>…)'
-        : isMiniMaxRef2va
-          ? 'Ảnh nhân vật / bối cảnh (tối đa 9)'
-          : isMiniMaxRun
-            ? 'Ảnh First / Last Frame'
-            : isScail2V53
-              ? 'Ảnh toàn thân + cận mặt (1–2 ảnh)'
-              : 'Ảnh reference';
+      : isH3FaceRestore
+        ? 'Ảnh khuôn mặt tham chiếu (tuỳ chọn · tối đa 1)'
+        : isMiniMaxSwap
+          ? 'Ảnh nhân vật (<Picture 1>…)'
+          : isMiniMaxRef2va
+            ? 'Ảnh nhân vật / bối cảnh (tối đa 9)'
+            : isMiniMaxRun
+              ? 'Ảnh First / Last Frame'
+              : isScail2V53
+                ? 'Ảnh toàn thân + cận mặt (1–2 ảnh)'
+                : 'Ảnh reference';
   imageZone.querySelector('small').textContent = isFaceFusion
     ? 'Chọn 1 ảnh headshot chính diện (hoặc 2–3 ảnh cùng người để lấy embedding trung bình)'
     : isH3FaceRefinePlus
       ? 'Chọn 1–3 ảnh rõ mặt (V1 hỗ trợ tới 3 góc mặt; V2 dùng chân dung/character sheet)'
-      : isMiniMaxSwap
-        ? 'Chọn 1–9 ảnh nhân vật mới (nên rõ mặt & trang phục)'
-        : isMiniMaxRef2va
-          ? 'Thứ tự = <Picture 1>, <Picture 2>… trong Prompt'
-          : isMiniMaxRun
-            ? '0 ảnh = T2VA · 1 = I2VA · 2 = First+Last'
-            : isScail2V53
-              ? 'Ảnh 1: Toàn thân · Ảnh 2: Cận mặt (tuỳ chọn)'
-              : 'PNG, JPG, WEBP…';
+      : isH3FaceRestore
+        ? 'Bỏ trống = tự track khuôn mặt lớn nhất · Chọn 1 ảnh để khoá đúng nhân vật khi có nhiều người'
+        : isMiniMaxSwap
+          ? 'Chọn 1–9 ảnh nhân vật mới (nên rõ mặt & trang phục)'
+          : isMiniMaxRef2va
+            ? 'Thứ tự = <Picture 1>, <Picture 2>… trong Prompt'
+            : isMiniMaxRun
+              ? '0 ảnh = T2VA · 1 = I2VA · 2 = First+Last'
+              : isScail2V53
+                ? 'Ảnh 1: Toàn thân · Ảnh 2: Cận mặt (tuỳ chọn)'
+                : 'PNG, JPG, WEBP…';
   videoInput.disabled = hideVideoZone;
   videoZone.classList.toggle('hidden', hideVideoZone);
   videoZone.querySelector('strong').textContent = isFaceFusion || isH3FaceRefinePlus
     ? 'Video cần phục hồi mặt (1–10 video)'
-    : isUpscale
-      ? 'Video cần upscale (1–10 video)'
-      : isMiniMaxSwap
-        ? 'Video gốc cần swap (1 video)'
-        : isMiniMaxRef2va
-          ? 'Video tham chiếu (tối đa 3)'
-          : 'Video reference';
+    : isH3FaceRestore
+      ? 'Video cần phục hồi khuôn mặt (1–10 video)'
+      : isUpscale
+        ? 'Video cần upscale (1–10 video)'
+        : isMiniMaxSwap
+          ? 'Video gốc cần swap (1 video)'
+          : isMiniMaxRef2va
+            ? 'Video tham chiếu (tối đa 3)'
+            : 'Video reference';
   videoZone.querySelector('small').textContent = isFaceFusion
     ? 'MP4, MOV, WEBM · Khuyên dùng bản đã upscale (RelayVSR X2 / RTX VSR), giữ nguyên audio gốc'
     : isH3FaceRefinePlus
       ? 'MP4, MOV, WEBM · Tự track, phục hồi mặt theo V1/V2 và giữ nguyên audio gốc'
-      : isUpscale
-        ? 'MP4, MOV, WEBM · Upscale tuần tự và giữ audio gốc'
-        : isMiniMaxSwap
-          ? 'MP4, MOV, WEBM · Tự cắt theo giây bắt đầu & thời lượng'
-          : isMiniMaxRef2va
-            ? 'Thứ tự = <Video 1>, <Video 2>… trong Prompt'
-            : 'MP4, MOV, WEBM…';
+      : isH3FaceRestore
+        ? 'MP4, MOV, WEBM · Detect & crop mặt → VOSR2 → ghép lại & giữ audio gốc'
+        : isUpscale
+          ? 'MP4, MOV, WEBM · Upscale tuần tự và giữ audio gốc'
+          : isMiniMaxSwap
+            ? 'MP4, MOV, WEBM · Tự cắt theo giây bắt đầu & thời lượng'
+            : isMiniMaxRef2va
+              ? 'Thứ tự = <Video 1>, <Video 2>… trong Prompt'
+              : 'MP4, MOV, WEBM…';
   audioInput.disabled = !showAudioZone;
   audioZone.classList.toggle('hidden', !showAudioZone);
   document.querySelector('.prompt-field').classList.toggle('hidden', preset !== 'custom' && !isMiniMaxRun && !isMiniMaxSwap);
@@ -534,6 +568,7 @@ function updatePreset() {
     flashvsr_upscale: ['FlashVSR v1.1 · Tiny Long + Audio', 'Chọn từ 1 đến 10 video (tối thiểu 21 frame). Mặc định dùng Tiny Long (streaming low-VRAM cho L4) ở 4x rồi đưa về 1080p, bật tiling + color fix và giữ nguyên FPS + audio gốc.'],
     relayvsr_x2_int8_convrot: ['RelayVSR X2 · INT8 ConvRot (ComfyUI Native)', 'Chọn từ 1 đến 10 video (tối ưu cho video MiniMax H3 768×1344 → 1536×2688). Dùng node native RelayVSRConditioning + VSRDecode (1 step, euler/simple, CFG 1.0), giữ nguyên FPS + audio gốc, tuỳ chọn Lanczos về 1080p.'],
     relayvsr_x2_original: ['RelayVSR X2 · Original BF16 (LightX2V)', 'Chọn từ 1 đến 10 video. Dùng checkpoint gốc wan_x2 + flash_x2 qua LightX2V (venv riêng, không sửa môi trường ComfyUI). Ưu tiên Full GPU, tự chuyển block offload nếu thiếu VRAM; báo lỗi rõ nếu vẫn OOM (không tự hạ INT8).'],
+    h3_face_restore: ['H3 Face Restore · VOSR2 (4 node: #163 + #188 + #187 + #191)', 'Tách riêng workflow phục hồi mặt cho video MiniMax H3 / CodecOPSD (không đụng code CodecOPSD gốc): H3FaceTrackCrop (#163) → VOSR2ModelLoader (#188) + VOSR2Upscale (#187) → H3FaceStitch (#191), giữ nguyên FPS và audio gốc. Chọn 1–10 video + tối đa 1 ảnh mặt tham chiếu (tuỳ chọn).'],
     [rtxVsrPreset]: ['NVIDIA RTX Video Super Resolution', 'Chọn 1–10 video SDR. Lần đầu tự cài NVIDIA VFX trên GPU cloud. Xử lý từng frame, giữ audio và ghi tốc độ thực tế trong run-report.json.'],
     minimax_h3_install_all: ['MiniMax H3 (FL2VA + Ref2VA) installer', 'Cài ComfyUI/SageAttention song song lúc tải đồng thời cả 7 file FL2VA + Ref2VA (tối đa 8 luồng aria2c x16; cần đĩa trống ~75–80 GiB).'],
     minimax_h3_install: ['MiniMax H3 FL2VA installer', 'Cài ComfyUI + SageAttention + aria2c và tải song song bộ model MiniMax H3 FL2VA (tự nhận INT8 cho CUDA 13+ hoặc FP8).'],
@@ -576,6 +611,13 @@ relayvsrShortEdge?.addEventListener('change', syncRelayvsrCommand);
 relayvsrDetail?.addEventListener('change', syncRelayvsrCommand);
 relayvsrOffload?.addEventListener('change', syncRelayvsrCommand);
 relayvsrPreserveNative?.addEventListener('change', syncRelayvsrCommand);
+h3FaceCropProfile?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FaceCropFactor?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FaceConfidence?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FaceColorAlignment?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FacePasteRegion?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FaceBlend?.addEventListener('change', syncH3FaceRestoreCommand);
+h3FaceDtype?.addEventListener('change', syncH3FaceRestoreCommand);
 rtxVsrQuality.addEventListener('change', syncRtxVsrCommand);
 rtxVsrSize.addEventListener('change', syncRtxVsrCommand);
 rtxVsrSharpen.addEventListener('change', syncRtxVsrCommand);
@@ -703,6 +745,9 @@ function getReferenceOrderLabel(type, index, preset) {
   if (preset === 'scail2_run_v53') {
     return num === 1 ? 'Ảnh 1 · Toàn thân' : num === 2 ? 'Ảnh 2 · Cận mặt' : `Ảnh ${num}`;
   }
+  if (preset === 'h3_face_restore' && type === 'image') {
+    return index === 0 ? 'Ảnh mặt tham chiếu' : `Ảnh ${index + 1}`;
+  }
   return `Ảnh ${num}`;
 }
 
@@ -751,6 +796,7 @@ function renderReferencePreviews(picker) {
       if (type === 'image') releaseImagePreviewUrl(removed);
       renderReferencePreviews(picker);
       syncMiniMaxCommand();
+      syncH3FaceRestoreCommand();
     });
     top.append(badge, removeBtn);
     card.append(top);
@@ -802,25 +848,44 @@ function renderReferencePreviews(picker) {
 for (const picker of referencePickers) {
   const { input, zone, files, extensions } = picker;
   const { type } = zone.dataset;
+  const matchesType = (file) => file.type.startsWith(`${type}/`) || extensions.test(file.name);
   const addFiles = (incoming, filterByType) => {
     for (const file of incoming) {
       if (type === 'image' && files.length >= 10) break;
-      if (filterByType && !file.type.startsWith(`${type}/`) && !extensions.test(file.name)) continue;
+      if (filterByType && !matchesType(file)) continue;
       files.push(file);
     }
     renderReferencePreviews(picker);
     syncMiniMaxCommand();
+    syncH3FaceRestoreCommand();
   };
   input.addEventListener('change', () => {
     addFiles(input.files, type === 'image');
     input.value = '';
   });
   zone.querySelector('.reference-add-btn').addEventListener('click', () => input.click());
+  if (type === 'image') {
+    zone.addEventListener('click', (event) => {
+      if (!input.disabled && !event.target.closest('button, input')) zone.focus({ preventScroll: true });
+    });
+    zone.addEventListener('paste', (event) => {
+      const clipboard = event.clipboardData;
+      if (input.disabled || !clipboard) return;
+      const clipboardFiles = clipboard.files.length
+        ? Array.from(clipboard.files)
+        : Array.from(clipboard.items, (item) => item.getAsFile()).filter(Boolean);
+      const images = clipboardFiles.filter(matchesType);
+      if (!images.length) return;
+      event.preventDefault();
+      addFiles(images, false);
+    });
+  }
   zone.querySelector('.reference-clear-btn').addEventListener('click', () => {
     if (type === 'image') files.forEach(releaseImagePreviewUrl);
     files.length = 0;
     renderReferencePreviews(picker);
     syncMiniMaxCommand();
+    syncH3FaceRestoreCommand();
   });
 
   for (const eventName of ['dragenter', 'dragover']) {
@@ -884,6 +949,7 @@ form.addEventListener('submit', async (event) => {
   const isSeedvr2 = seedvr2Presets.includes(modelPreset.value);
   const isFlashvsr = flashvsrPresets.includes(modelPreset.value);
   const isRelayvsr = relayvsrPresets.includes(modelPreset.value);
+  const isH3FaceRestore = h3FaceRestorePresets.includes(modelPreset.value);
   const isRtxVsr = modelPreset.value === rtxVsrPreset;
   const isH3FaceRefinePlus = h3FaceRefinePlusPresets.includes(modelPreset.value);
   const isFaceFusion = modelPreset.value === faceFusionPreset;
@@ -896,6 +962,8 @@ form.addEventListener('submit', async (event) => {
   if (isSeedvr2 && (videos < 1 || videos > 10)) return showFormError('SeedVR2 Upscale cần từ 1 đến 10 video.');
   if (isFlashvsr && (videos < 1 || videos > 10)) return showFormError('FlashVSR Upscale cần từ 1 đến 10 video.');
   if (isRelayvsr && (videos < 1 || videos > 10)) return showFormError('RelayVSR X2 Upscale cần từ 1 đến 10 video.');
+  if (isH3FaceRestore && (videos < 1 || videos > 10)) return showFormError('H3 Face Restore cần từ 1 đến 10 video.');
+  if (isH3FaceRestore && images > 1) return showFormError('H3 Face Restore chỉ nhận tối đa 1 ảnh khuôn mặt tham chiếu (tuỳ chọn).');
   const scail2Run = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'].includes(modelPreset.value);
   if (modelPreset.value === 'scail2_run_v53' && (images < 1 || images > 2)) {
     return showFormError('SCAIL2 v5.3 cần 1 hoặc 2 ảnh reference (1: Toàn thân, 2: Cận cảnh mặt).');
