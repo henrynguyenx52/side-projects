@@ -347,4 +347,72 @@ test('buildMiniMaxH3CommandTemplate adds RelayVSR X2 auto-upscale flags when req
   });
   assert.match(originalNoResize, /--upscale-preset relayvsr_x2_original --output-dir/);
   assert.doesNotMatch(originalNoResize, /--upscale-short-edge/);
+
+  const rtxDefault = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    upscalePreset: 'rtx_vsr_upscale',
+  });
+  assert.match(rtxDefault, /--upscale-preset rtx_vsr_upscale --output-dir/);
+  assert.doesNotMatch(rtxDefault, /--upscale-rtx-quality|--upscale-rtx-size|--upscale-rtx-sharpen/);
+
+  const rtxCustom = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    upscalePreset: 'rtx_vsr_upscale',
+    upscaleRtxQuality: 'high',
+    upscaleRtxSize: '2x',
+    upscaleRtxSharpen: true,
+  });
+  assert.match(
+    rtxCustom,
+    /--upscale-preset rtx_vsr_upscale --upscale-rtx-quality high --upscale-rtx-size 2x --upscale-rtx-sharpen --output-dir/,
+  );
+});
+
+test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate support sharp 8-step Sol-Attn FP16 preset', () => {
+  const model = normalizeVideoApiModel('minimax-h3-ref2va-8step-sol-fp16');
+  assert.equal(model.preset, 'minimax_h3_ref2va_8step_sol_fp16');
+  assert.equal(model.task, 'ref2va');
+  assert.equal(model.sharp8Step, true);
+
+  const cmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    sharp8Step: true,
+    guideFirst: true,
+    upscalePreset: 'rtx_vsr_upscale',
+  });
+  assert.match(cmd, /--task ref2va .*--sharp-8step .*--ref-size max --guide-first .*--upscale-preset rtx_vsr_upscale --output-dir/);
+  assert.doesNotMatch(cmd, /--codecopsd-extra|--turbo-8step/);
+
+  const denseCmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    sharp8Step: true,
+    solAttn: false,
+  });
+  assert.match(denseCmd, /--sharp-8step .*--ref-size max --no-sol-attn --output-dir/);
+
+  const codecopsdFp16Model = normalizeVideoApiModel('minimax-h3-codecopsd-extra-fp16');
+  assert.equal(codecopsdFp16Model.preset, 'minimax_h3_codecopsd_extra_fp16');
+  assert.equal(codecopsdFp16Model.codecopsdExtra, true);
+  assert.equal(codecopsdFp16Model.fp16Vae, true);
+  assert.equal(codecopsdFp16Model.solDenseBlocks, '0,1,47,48,49');
+
+  const codecopsdFp16Cmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    fp16Vae: true,
+    solDenseBlocks: '0,1,47,48,49',
+    ref2vaModel: 'singularity_v1.3',
+  });
+  assert.match(
+    codecopsdFp16Cmd,
+    /--codecopsd-extra .*--ref2va-model singularity_v1\.3 --fp16-vae --sol-dense-blocks '0,1,47,48,49' --output-dir/,
+  );
+
+  const fl2vaIgnoresRef2vaModel = buildMiniMaxH3CommandTemplate({
+    task: 'fl2va',
+    ref2vaModel: 'singularity_v1.3',
+  });
+  assert.doesNotMatch(fl2vaIgnoresRef2vaModel, /--ref2va-model/);
 });

@@ -38,6 +38,9 @@ DEFAULT_FL2V_TURBO_STEPS = 8
 DEFAULT_REF2V_TURBO_STEPS = 4
 DEFAULT_REF2V_TURBO_8STEP_STEPS = 8
 DEFAULT_CODECOPSD_STEPS = 6
+DEFAULT_CODECOPSD_SOL_DENSE_BLOCKS = "0, 1"
+DEFAULT_CODECOPSD_FP16_SOL_DENSE_BLOCKS = "0, 1, 47, 48, 49"
+DEFAULT_SHARP_SOL_DENSE_BLOCKS = "0, 1, 48, 49"
 DEFAULT_TURBO_STEPS = DEFAULT_FL2V_TURBO_STEPS
 DEFAULT_SHIFT_VIDEO = 12.0
 DEFAULT_SHIFT_AUDIO = 3.0
@@ -198,6 +201,14 @@ def _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names):
     return refs, video_refs, audio_refs
 
 
+def _normalize_dense_blocks(value, fallback):
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return ", ".join(items) if items else fallback
+
+
 def build_codecopsd_extra_api_prompt(
     *,
     precision,
@@ -214,6 +225,8 @@ def build_codecopsd_extra_api_prompt(
     ref_audio_names=None,
     codecopsd_enabled=True,
     sol_attn=True,
+    sol_dense_blocks=DEFAULT_CODECOPSD_SOL_DENSE_BLOCKS,
+    use_fp16_vae=False,
     codec_pruning="default",
     drop_rate=66,
     vlm_drop=True,
@@ -225,6 +238,7 @@ def build_codecopsd_extra_api_prompt(
     generate_audio=True,
     keep_video_audio=False,
     guide_first=False,
+    ref2va_model="base",
 ):
     """Build ComfyUI API graph matching official CodecOPSD Extra Accelerated (ref2va_extra_acceleration.json)."""
     if guide_first:
@@ -244,17 +258,20 @@ def build_codecopsd_extra_api_prompt(
     if vlm_precision not in ("bf16", "fp32"):
         raise ValueError(f"vlm_precision không hợp lệ: {vlm_precision}")
 
-    profile = installer.PRECISION_PROFILES[precision]
+    unet_name, _ = installer.resolve_ref2va_unet(precision, ref2va_model)
     refs, video_refs, audio_refs = _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names)
     if keep_video_audio and not video_refs:
         raise ValueError("--keep-video-audio yêu cầu ít nhất 1 video tham chiếu (--videos)")
     effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
+    dense_blocks_value = _normalize_dense_blocks(sol_dense_blocks, DEFAULT_CODECOPSD_SOL_DENSE_BLOCKS)
+    encode_vae_name = installer.VIDEO_VAE_FP16_NAME if use_fp16_vae else installer.TAEH3_NAME
+    decode_vae_node = "3" if use_fp16_vae else "42"
 
     graph = {
         "1": {
             "class_type": "UNETLoader",
             "inputs": {
-                "unet_name": profile["ref2va"],
+                "unet_name": unet_name,
                 "weight_dtype": "default",
             },
         },
@@ -268,15 +285,11 @@ def build_codecopsd_extra_api_prompt(
         },
         "3": {
             "class_type": "VAELoader",
-            "inputs": {"vae_name": installer.TAEH3_NAME},
+            "inputs": {"vae_name": encode_vae_name},
         },
         "4": {
             "class_type": "VAELoader",
             "inputs": {"vae_name": installer.AUDIO_VAE_NAME},
-        },
-        "42": {
-            "class_type": "VAELoader",
-            "inputs": {"vae_name": installer.SOL_VIDEO_VAE_NAME},
         },
         "5": {
             "class_type": "LoraLoaderModelOnly",
@@ -287,6 +300,11 @@ def build_codecopsd_extra_api_prompt(
             },
         },
     }
+    if not use_fp16_vae:
+        graph["42"] = {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.SOL_VIDEO_VAE_NAME},
+        }
 
     model_node = "5"
     if float(realism_strength or 0.0) > 0.0:
@@ -309,7 +327,7 @@ def build_codecopsd_extra_api_prompt(
                 "selection.tau": 1.0,
                 "start_percent": 0.0,
                 "end_percent": 1.0,
-                "dense_blocks": "0, 1",
+                "dense_blocks": dense_blocks_value,
                 "min_tokens": 12288,
                 "extra_tokens": 0,
                 "sink_conditioning": "exact_kv_and_rows",
@@ -412,7 +430,7 @@ def build_codecopsd_extra_api_prompt(
         "class_type": "VAEDecode",
         "inputs": {
             "samples": ["13", 0],
-            "vae": ["42", 0],
+            "vae": [decode_vae_node, 0],
         },
     }
     create_inputs = {
@@ -456,6 +474,232 @@ def build_codecopsd_extra_api_prompt(
     return graph
 
 
+def build_ref2va_sharp_8step_api_prompt(
+    *,
+    precision,
+    prompt,
+    width,
+    height,
+    length,
+    steps=DEFAULT_REF2V_TURBO_8STEP_STEPS,
+    seed,
+    output_prefix,
+    realism_strength=0.0,
+    shift_video=DEFAULT_SHIFT_VIDEO,
+    shift_audio=DEFAULT_SHIFT_AUDIO,
+    ref_image_names=None,
+    ref_video_names=None,
+    ref_audio_names=None,
+    ref_size="max",
+    guide_first=False,
+    sol_attn=True,
+    sol_dense_blocks=DEFAULT_SHARP_SOL_DENSE_BLOCKS,
+    ref2va_model="base",
+):
+    """Build Ref2VA 8-step sharp workflow: LightX2V 8-step + Sol-Attn (first/last dense blocks) + FP16 Video VAE."""
+    if width % CANVAS_MULTIPLE != 0 or height % CANVAS_MULTIPLE != 0 or width <= 0 or height <= 0:
+        raise ValueError(f"Kích thước {width}x{height} phải > 0 và là bội số của {CANVAS_MULTIPLE}")
+    unet_name, _ = installer.resolve_ref2va_unet(precision, ref2va_model)
+    refs, video_refs, audio_refs = _validate_ref2va_inputs(ref_image_names, ref_video_names, ref_audio_names)
+    effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
+    dense_blocks_value = _normalize_dense_blocks(sol_dense_blocks, DEFAULT_SHARP_SOL_DENSE_BLOCKS)
+
+    graph = {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": unet_name,
+                "weight_dtype": "default",
+            },
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": installer.TEXT_ENCODER_NAME,
+                "type": "minimax",
+                "device": "default",
+            },
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.VIDEO_VAE_FP16_NAME},
+        },
+        "4": {
+            "class_type": "VAELoader",
+            "inputs": {"vae_name": installer.AUDIO_VAE_NAME},
+        },
+        "5": {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": ["1", 0],
+                "lora_name": installer.TURBO_LORA_REF2V_8STEP_NAME,
+                "strength_model": 1.0,
+            },
+        },
+    }
+
+    model_node = "5"
+    if float(realism_strength or 0.0) > 0.0:
+        graph["19"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_node, 0],
+                "lora_name": installer.REALISM_LORA_NAME,
+                "strength_model": float(realism_strength),
+            },
+        }
+        model_node = "19"
+
+    if float(shift_video or 0.0) > 0.0 or float(shift_audio or 0.0) > 0.0:
+        graph["50"] = {
+            "class_type": "MiniMaxH3SigmaShift",
+            "inputs": {
+                "model": [model_node, 0],
+                "shift_video": float(shift_video),
+                "shift_audio": float(shift_audio),
+            },
+        }
+        model_node = "50"
+
+    if sol_attn:
+        graph["40"] = {
+            "class_type": "BlockSparseAttention",
+            "inputs": {
+                "model": [model_node, 0],
+                "selection": "sol-attn",
+                "selection.tau": 1.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": dense_blocks_value,
+                "min_tokens": 12288,
+                "extra_tokens": 0,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        }
+        model_node = "40"
+
+    r2v_inputs = {
+        "clip": ["2", 0],
+        "vae": ["3", 0],
+        "audio_vae": ["4", 0],
+        "prompt": normalize_ref_prompt(effective_prompt),
+        "width": int(width),
+        "height": int(height),
+        "length": int(length),
+        "ref_image_size": ref_size if ref_size in ("match", "max") else "max",
+    }
+    for idx, image_name in enumerate(refs):
+        node_id = str(20 + idx)
+        graph[node_id] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": image_name},
+        }
+        r2v_inputs[f"ref_images.ref_image_{idx}"] = [node_id, 0]
+    for idx, video_name in enumerate(video_refs):
+        node_id = str(60 + idx)
+        graph[node_id] = {
+            "class_type": "LoadVideo",
+            "inputs": {"file": video_name},
+        }
+        r2v_inputs[f"ref_videos.ref_video_{idx}"] = [node_id, 0]
+    for idx, audio_name in enumerate(audio_refs):
+        node_id = str(30 + idx)
+        graph[node_id] = {
+            "class_type": "LoadAudio",
+            "inputs": {"audio": audio_name},
+        }
+        r2v_inputs[f"ref_audios.ref_audio_{idx}"] = [node_id, 0]
+
+    graph["8"] = {
+        "class_type": "MiniMaxH3ReferenceToVideo",
+        "inputs": r2v_inputs,
+    }
+    conditioning_node = ["8", 0]
+    if guide_first and refs:
+        graph["18"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": ["8", 0],
+                "vae": ["3", 0],
+                "latent": ["8", 1],
+                "image": ["20", 0],
+                "frame_idx": 0,
+            },
+        }
+        conditioning_node = ["18", 0]
+
+    graph["9"] = {
+        "class_type": "RandomNoise",
+        "inputs": {"noise_seed": int(seed)},
+    }
+    graph["10"] = {
+        "class_type": "BasicGuider",
+        "inputs": {
+            "model": [model_node, 0],
+            "conditioning": conditioning_node,
+        },
+    }
+    graph["11"] = {
+        "class_type": "KSamplerSelect",
+        "inputs": {"sampler_name": "res_multistep"},
+    }
+    graph["12"] = {
+        "class_type": "BasicScheduler",
+        "inputs": {
+            "model": [model_node, 0],
+            "scheduler": "simple",
+            "steps": int(steps),
+            "denoise": 1.0,
+        },
+    }
+    graph["13"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "inputs": {
+            "noise": ["9", 0],
+            "guider": ["10", 0],
+            "sampler": ["11", 0],
+            "sigmas": ["12", 0],
+            "latent_image": ["8", 1],
+        },
+    }
+    graph["14"] = {
+        "class_type": "VAEDecode",
+        "inputs": {
+            "samples": ["13", 0],
+            "vae": ["3", 0],
+        },
+    }
+    graph["15"] = {
+        "class_type": "VAEDecodeAudio",
+        "inputs": {
+            "samples": ["13", 0],
+            "vae": ["4", 0],
+        },
+    }
+    graph["16"] = {
+        "class_type": "CreateVideo",
+        "inputs": {
+            "images": ["14", 0],
+            "fps": float(FPS),
+            "audio": ["15", 0],
+            "bit_depth": 8,
+            "color_space": "sRGB",
+            "chroma_subsampling": "none",
+        },
+    }
+    graph["17"] = {
+        "class_type": "SaveVideo",
+        "inputs": {
+            "video": ["16", 0],
+            "filename_prefix": output_prefix,
+            "format": "mp4",
+            "codec": "h264",
+        },
+    }
+    return graph
+
+
 def build_api_prompt(
     *,
     precision,
@@ -480,8 +724,11 @@ def build_api_prompt(
     ref_size="max",
     guide_first=False,
     codecopsd_extra=False,
+    sharp_8step=False,
     codecopsd_enabled=True,
     sol_attn=True,
+    sol_dense_blocks="",
+    use_fp16_vae=False,
     codec_pruning="default",
     drop_rate=66,
     vlm_drop=True,
@@ -492,9 +739,36 @@ def build_api_prompt(
     gpu_video_encode=True,
     generate_audio=True,
     keep_video_audio=False,
+    ref2va_model="base",
 ):
     if task not in ("fl2va", "ref2va"):
         raise ValueError(f"Task không hợp lệ: {task}")
+    if sharp_8step:
+        if task != "ref2va":
+            raise ValueError("--sharp-8step chỉ hỗ trợ task ref2va")
+        if codecopsd_extra:
+            raise ValueError("Không kết hợp --sharp-8step với --codecopsd-extra")
+        return build_ref2va_sharp_8step_api_prompt(
+            precision=precision,
+            prompt=prompt,
+            width=width,
+            height=height,
+            length=length,
+            steps=steps,
+            seed=seed,
+            output_prefix=output_prefix,
+            realism_strength=realism_strength,
+            shift_video=shift_video,
+            shift_audio=shift_audio,
+            ref_image_names=ref_image_names,
+            ref_video_names=ref_video_names,
+            ref_audio_names=ref_audio_names,
+            ref_size=ref_size,
+            guide_first=guide_first,
+            sol_attn=sol_attn,
+            sol_dense_blocks=sol_dense_blocks,
+            ref2va_model=ref2va_model,
+        )
     if codecopsd_extra:
         if task != "ref2va":
             raise ValueError("CodecOPSD Extra Accelerated chỉ hỗ trợ task ref2va")
@@ -513,6 +787,8 @@ def build_api_prompt(
             ref_audio_names=ref_audio_names,
             codecopsd_enabled=codecopsd_enabled,
             sol_attn=sol_attn,
+            sol_dense_blocks=_normalize_dense_blocks(sol_dense_blocks, DEFAULT_CODECOPSD_SOL_DENSE_BLOCKS),
+            use_fp16_vae=use_fp16_vae,
             codec_pruning=codec_pruning,
             drop_rate=drop_rate,
             vlm_drop=vlm_drop,
@@ -524,8 +800,12 @@ def build_api_prompt(
             generate_audio=generate_audio,
             keep_video_audio=keep_video_audio,
             guide_first=guide_first,
+            ref2va_model=ref2va_model,
         )
     profile = installer.PRECISION_PROFILES[precision]
+    unet_name = (
+        installer.resolve_ref2va_unet(precision, ref2va_model)[0] if task == "ref2va" else profile[task]
+    )
     default_lora = installer.TURBO_LORA_FL2V_NAME if task == "fl2va" else installer.TURBO_LORA_REF2V_NAME
     lora_name = turbo_lora_name or default_lora
     effective_prompt = apply_realism_prompt_trigger(prompt, realism_strength)
@@ -533,7 +813,7 @@ def build_api_prompt(
         "1": {
             "class_type": "UNETLoader",
             "inputs": {
-                "unet_name": profile[task],
+                "unet_name": unet_name,
                 "weight_dtype": "default",
             },
         },
@@ -1082,9 +1362,12 @@ def parse_args():
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--turbo", action="store_true")
     parser.add_argument("--turbo-8step", action="store_true")
+    parser.add_argument("--sharp-8step", action="store_true")
     parser.add_argument("--codecopsd-extra", action="store_true")
     parser.add_argument("--no-codecopsd", action="store_true")
     parser.add_argument("--no-sol-attn", action="store_true")
+    parser.add_argument("--sol-dense-blocks", default="")
+    parser.add_argument("--fp16-vae", action="store_true")
     parser.add_argument("--codec-pruning", choices=["default", "priority", "threshold", "off"], default="default")
     parser.add_argument("--drop-rate", type=int, default=66)
     parser.add_argument("--no-vlm-drop", action="store_true")
@@ -1099,6 +1382,7 @@ def parse_args():
     parser.add_argument("--shift-video", type=float, default=DEFAULT_SHIFT_VIDEO)
     parser.add_argument("--shift-audio", type=float, default=DEFAULT_SHIFT_AUDIO)
     parser.add_argument("--precision", choices=["auto", "int8", "fp8"], default="auto")
+    parser.add_argument("--ref2va-model", choices=list(installer.VALID_REF2VA_MODELS), default="base")
     parser.add_argument("--ref-size", choices=["max", "match"], default="max")
     parser.add_argument("--guide-first", action="store_true")
     parser.add_argument("--ratio", default="")
@@ -1106,10 +1390,43 @@ def parse_args():
     parser.add_argument("--height", type=int, default=0)
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--port", type=int, default=8190)
-    parser.add_argument("--upscale-preset", choices=["none", "relayvsr_x2_int8_convrot", "relayvsr_x2_original"], default="none")
+    parser.add_argument(
+        "--upscale-preset",
+        choices=["none", "relayvsr_x2_int8_convrot", "relayvsr_x2_original", "rtx_vsr_upscale"],
+        default="none",
+    )
     parser.add_argument("--upscale-short-edge", type=int, default=0)
     parser.add_argument("--upscale-preserve-native", action="store_true")
+    parser.add_argument("--upscale-rtx-quality", choices=["ultra", "high"], default="ultra")
+    parser.add_argument("--upscale-rtx-size", choices=["short-edge", "portrait", "2x"], default="short-edge")
+    parser.add_argument("--upscale-rtx-sharpen", action="store_true")
     return parser.parse_args()
+
+
+def run_rtx_vsr_auto_upscale(input_paths, stage_dir, *, quality="ultra", size="short-edge", sharpen=False):
+    """Run rtx_vsr_upscale_pipeline.py in a subprocess so NGX compat re-exec never re-runs MiniMax H3."""
+    script_path = SCRIPT_DIR / "rtx_vsr_upscale_pipeline.py"
+    if not script_path.is_file():
+        raise RuntimeError(f"Không tìm thấy rtx_vsr_upscale_pipeline.py tại {script_path}")
+    cmd = [
+        sys.executable,
+        str(script_path),
+        "--inputs",
+        *[str(item) for item in input_paths],
+        "--output-dir",
+        str(stage_dir),
+        "--quality",
+        quality,
+        "--size",
+        size,
+    ]
+    if sharpen:
+        cmd.append("--sharpen")
+    subprocess.run(cmd, check=True)
+    report_path = Path(stage_dir) / "run-report.json"
+    if not report_path.is_file():
+        raise RuntimeError(f"RTX VSR hoàn tất nhưng không tìm thấy {report_path}")
+    return json.loads(report_path.read_text(encoding="utf-8"))
 
 
 def main():
@@ -1172,16 +1489,36 @@ def main():
         raise RuntimeError("--shift-video và --shift-audio phải >= 0")
 
     codecopsd_extra = bool(args.codecopsd_extra)
+    sharp_8step = bool(args.sharp_8step)
     if codecopsd_extra and args.task != "ref2va":
         raise RuntimeError("--codecopsd-extra chỉ hỗ trợ --task ref2va")
-    if codecopsd_extra and (args.turbo or args.turbo_8step):
-        raise RuntimeError("Không kết hợp --codecopsd-extra (Pika H3 Flex) với --turbo hoặc --turbo-8step")
+    if sharp_8step and args.task != "ref2va":
+        raise RuntimeError("--sharp-8step chỉ hỗ trợ --task ref2va")
+    if codecopsd_extra and (args.turbo or args.turbo_8step or sharp_8step):
+        raise RuntimeError("Không kết hợp --codecopsd-extra (Pika H3 Flex) với --turbo, --turbo-8step hoặc --sharp-8step")
+    if sharp_8step and (args.turbo or args.turbo_8step):
+        raise RuntimeError("Không kết hợp --sharp-8step với --turbo hoặc --turbo-8step")
     if codecopsd_extra and args.guide_first:
         raise RuntimeError("CodecOPSD Extra Accelerated không hỗ trợ --guide-first (MiniMaxH3AddGuide)")
+    if args.ref2va_model != "base" and args.task != "ref2va":
+        raise RuntimeError("--ref2va-model chỉ hỗ trợ --task ref2va")
 
-    use_turbo = bool(args.turbo or args.turbo_8step) and not codecopsd_extra
-    use_ref2v_8step = bool(args.turbo_8step and args.task == "ref2va")
+    use_turbo = bool(args.turbo or args.turbo_8step or sharp_8step) and not codecopsd_extra
+    use_ref2v_8step = bool((args.turbo_8step or sharp_8step) and args.task == "ref2va")
     turbo_steps_hint = 8 if use_ref2v_8step else None
+    codecopsd_fp16_vae = bool(codecopsd_extra and args.fp16_vae)
+    resolved_dense_blocks = (
+        _normalize_dense_blocks(args.sol_dense_blocks, DEFAULT_SHARP_SOL_DENSE_BLOCKS)
+        if sharp_8step
+        else (
+            _normalize_dense_blocks(
+                args.sol_dense_blocks,
+                DEFAULT_CODECOPSD_FP16_SOL_DENSE_BLOCKS if codecopsd_fp16_vae else DEFAULT_CODECOPSD_SOL_DENSE_BLOCKS,
+            )
+            if codecopsd_extra
+            else ""
+        )
+    )
 
     timings = {}
     with installer.record_stage(timings, "setup"):
@@ -1193,6 +1530,9 @@ def main():
             include_realism=realism_strength > 0.0,
             turbo_steps=turbo_steps_hint,
             include_codecopsd=codecopsd_extra,
+            use_fp16_video_vae=bool(sharp_8step or codecopsd_fp16_vae),
+            require_sparse_attention=bool(sharp_8step and not args.no_sol_attn),
+            ref2va_model=args.ref2va_model,
             task=args.task,
             timings=timings,
             skip_setup=skip_setup,
@@ -1268,7 +1608,11 @@ def main():
             ref_audio_names.append(target.name)
 
     relative_output = Path("gpu-cloud-runner") / job_tag
-    mode_tag = "CODECOPSD_EXTRA" if codecopsd_extra else ("TURBO" if use_turbo else "STD")
+    mode_tag = (
+        ("CODECOPSD_EXTRA_FP16" if codecopsd_fp16_vae else "CODECOPSD_EXTRA")
+        if codecopsd_extra
+        else ("SHARP_8STEP" if sharp_8step else ("TURBO" if use_turbo else "STD"))
+    )
     task_tag = args.task.upper()
     api_prompt = build_api_prompt(
         precision=precision,
@@ -1293,8 +1637,11 @@ def main():
         ref_size=args.ref_size,
         guide_first=args.guide_first,
         codecopsd_extra=codecopsd_extra,
+        sharp_8step=sharp_8step,
         codecopsd_enabled=not args.no_codecopsd,
         sol_attn=not args.no_sol_attn,
+        sol_dense_blocks=resolved_dense_blocks,
+        use_fp16_vae=codecopsd_fp16_vae,
         codec_pruning=args.codec_pruning,
         drop_rate=args.drop_rate,
         vlm_drop=not args.no_vlm_drop,
@@ -1305,6 +1652,7 @@ def main():
         gpu_video_encode=not args.no_gpu_encode,
         generate_audio=not args.no_audio,
         keep_video_audio=bool(args.keep_video_audio),
+        ref2va_model=args.ref2va_model,
     )
     prompt_dump = output_dir / "minimax-h3-api-prompt.json"
     prompt_dump.write_text(json.dumps(api_prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1382,26 +1730,37 @@ def main():
             stage_dir = output_dir / ".upscale_stage"
             stage_dir.mkdir(parents=True, exist_ok=True)
             try:
-                upscale_argv = [
-                    "--preset",
-                    args.upscale_preset,
-                    "--comfyui",
-                    str(comfyui),
-                    "--inputs",
-                    *[str(output_dir / name) for name in outputs],
-                    "--output-dir",
-                    str(stage_dir),
-                    "--short-edge",
-                    str(int(args.upscale_short_edge or 0)),
-                    "--seed",
-                    str(seed),
-                    "--port",
-                    str(args.port),
-                ]
-                if args.upscale_preserve_native:
-                    upscale_argv.append("--preserve-native")
-                with installer.record_stage(timings, "auto_upscale"):
-                    upscale_report = relayvsr.main(upscale_argv)
+                input_videos = [output_dir / name for name in outputs]
+                if args.upscale_preset == "rtx_vsr_upscale":
+                    with installer.record_stage(timings, "auto_upscale"):
+                        upscale_report = run_rtx_vsr_auto_upscale(
+                            input_videos,
+                            stage_dir,
+                            quality=args.upscale_rtx_quality,
+                            size=args.upscale_rtx_size,
+                            sharpen=args.upscale_rtx_sharpen,
+                        )
+                else:
+                    upscale_argv = [
+                        "--preset",
+                        args.upscale_preset,
+                        "--comfyui",
+                        str(comfyui),
+                        "--inputs",
+                        *[str(path) for path in input_videos],
+                        "--output-dir",
+                        str(stage_dir),
+                        "--short-edge",
+                        str(int(args.upscale_short_edge or 0)),
+                        "--seed",
+                        str(seed),
+                        "--port",
+                        str(args.port),
+                    ]
+                    if args.upscale_preserve_native:
+                        upscale_argv.append("--preserve-native")
+                    with installer.record_stage(timings, "auto_upscale"):
+                        upscale_report = relayvsr.main(upscale_argv)
                 for upscaled_name in upscale_report.get("outputs", []):
                     src_up = stage_dir / upscaled_name
                     if src_up.is_file():
@@ -1418,13 +1777,27 @@ def main():
         report = {
             "task": args.task,
             "setup_skipped": skip_setup,
-            "preset_mode": "codecopsd_extra" if codecopsd_extra else ("turbo" if use_turbo else "standard"),
+            "preset_mode": (
+                ("codecopsd_extra_fp16" if codecopsd_fp16_vae else "codecopsd_extra")
+                if codecopsd_extra
+                else ("sharp_8step" if sharp_8step else ("turbo" if use_turbo else "standard"))
+            ),
             "precision": precision,
+            "ref2va_model": args.ref2va_model if args.task == "ref2va" else None,
+            "unet_name": (
+                installer.resolve_ref2va_unet(precision, args.ref2va_model)[0]
+                if args.task == "ref2va"
+                else installer.PRECISION_PROFILES[precision][args.task]
+            ),
             "sageattention": sage_enabled,
             "turbo": args.turbo,
+            "sharp_8step": sharp_8step,
             "codecopsd_extra": codecopsd_extra,
+            "codecopsd_fp16_vae": codecopsd_fp16_vae,
             "codecopsd_enabled": bool(codecopsd_extra and not args.no_codecopsd),
-            "sol_attn": bool(codecopsd_extra and not args.no_sol_attn),
+            "sol_attn": bool((codecopsd_extra or sharp_8step) and not args.no_sol_attn),
+            "sol_dense_blocks": resolved_dense_blocks or None,
+            "video_vae": installer.VIDEO_VAE_FP16_NAME if (sharp_8step or codecopsd_fp16_vae) else None,
             "picture_size": args.picture_size if codecopsd_extra else None,
             "video_size": args.video_size if codecopsd_extra else None,
             "codec_pruning": args.codec_pruning if codecopsd_extra else None,

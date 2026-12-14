@@ -17,6 +17,7 @@ import threading
 import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -918,6 +919,22 @@ def run_lightx2v_with_oom_policy(
     raise RuntimeError(f"LightX2V relayvsr_x2 thất bại (exit {code}).\n--- LightX2V log tail ---\n{tail}")
 
 
+def build_relayvsr_job_tag(output_dir):
+    """Build a collision-free job tag even when invoked via `<job>/output/.upscale_stage`."""
+    resolved = Path(output_dir).resolve()
+    candidates = [resolved.name, resolved.parent.name, resolved.parent.parent.name]
+    base = next(
+        (name for name in candidates if name and name not in (".upscale_stage", "output", "outputs")),
+        "job",
+    )
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-") or "job"
+    return f"{sanitized}-{uuid.uuid4().hex[:8]}"
+
+
+def _pick_latest_output(sources):
+    return max(sources, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+
 def run_int8_convrot_preset(args, input_paths, comfyui, output_dir, timings):
     summary = ensure_int8_environment(comfyui, output_dir, timings)
     sage_enabled = bool(summary.get("sageattention", True))
@@ -926,9 +943,10 @@ def run_int8_convrot_preset(args, input_paths, comfyui, output_dir, timings):
     cache_none = 0 < ram_gib <= 64.0
     seed = args.seed if args.seed >= 0 else random.SystemRandom().randint(1, 2**53 - 1)
 
-    job_tag = output_dir.parent.name.replace("/", "_")
+    job_tag = build_relayvsr_job_tag(output_dir)
     comfy_input_root = comfyui / "input"
     comfy_input_root.mkdir(parents=True, exist_ok=True)
+    comfy_job_output_dir = comfyui / "output" / "gpu-cloud-runner" / job_tag
     scratch_dir = output_dir / ".relayvsr_tmp"
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
@@ -967,6 +985,7 @@ def run_int8_convrot_preset(args, input_paths, comfyui, output_dir, timings):
                 copied_inputs.append(comfy_in)
 
                 rel_dir = Path("gpu-cloud-runner") / job_tag / f"relayvsr_item_{idx:02d}"
+                shutil.rmtree(comfyui / "output" / rel_dir, ignore_errors=True)
                 api_prompt = build_relayvsr_comfy_api_prompt(
                     video_name=input_name,
                     output_prefix=(rel_dir / f"{src_path.stem}_relayvsr_x2").as_posix(),
@@ -1007,7 +1026,7 @@ def run_int8_convrot_preset(args, input_paths, comfyui, output_dir, timings):
                 if not sources:
                     raise RuntimeError(f"ComfyUI hoàn tất nhưng không thấy file output tại {rel_dir}")
                 native_tmp = scratch_dir / f"item_{idx:02d}_native.mp4"
-                shutil.copy2(sources[0], native_tmp)
+                shutil.copy2(_pick_latest_output(sources), native_tmp)
 
                 finalized = finalize_upscaled_video(
                     native_tmp,
@@ -1071,6 +1090,7 @@ def run_int8_convrot_preset(args, input_paths, comfyui, output_dir, timings):
         h3.stop_comfyui(process, log_file)
         for temp_path in copied_inputs:
             temp_path.unlink(missing_ok=True)
+        shutil.rmtree(comfy_job_output_dir, ignore_errors=True)
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 

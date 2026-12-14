@@ -954,6 +954,148 @@ class MiniMaxH3CodecOPSDExtraTest(unittest.TestCase):
         self.assertIn("2.200000", ffmpeg_cmd)
         self.assertIn("7.000000", ffmpeg_cmd)
 
+    def test_sharp_8step_ref2va_uses_fp16_vae_sol_attn_and_preserves_existing_presets(self):
+        specs = INSTALLER.build_model_specs(
+            "int8",
+            include_turbo=True,
+            task="ref2va",
+            turbo_steps=8,
+            include_codecopsd=False,
+            use_fp16_video_vae=True,
+        )
+        self.assertIn(INSTALLER.VIDEO_VAE_FP16_NAME, specs)
+        self.assertIn(INSTALLER.TURBO_LORA_REF2V_8STEP_NAME, specs)
+        self.assertNotIn(INSTALLER.PIKA_H3_FLEX_LORA_NAME, specs)
+        self.assertNotIn(INSTALLER.CODECOPSD_LORA_NAME, specs)
+
+        graph = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="Close-up of <Picture 1> wearing <Picture 2>",
+            width=768,
+            height=1344,
+            length=243,
+            steps=8,
+            seed=77,
+            output_prefix="out/sharp",
+            task="ref2va",
+            sharp_8step=True,
+            ref_image_names=["face.png", "dress.png"],
+            guide_first=True,
+            realism_strength=0.8,
+        )
+        self.assertEqual(graph["3"]["inputs"]["vae_name"], INSTALLER.VIDEO_VAE_FP16_NAME)
+        self.assertEqual(graph["5"]["inputs"]["lora_name"], INSTALLER.TURBO_LORA_REF2V_8STEP_NAME)
+        self.assertEqual(graph["19"]["inputs"]["lora_name"], INSTALLER.REALISM_LORA_NAME)
+        self.assertEqual(graph["50"]["class_type"], "MiniMaxH3SigmaShift")
+        self.assertEqual(graph["40"]["class_type"], "BlockSparseAttention")
+        self.assertEqual(graph["40"]["inputs"]["selection"], "sol-attn")
+        self.assertEqual(graph["40"]["inputs"]["dense_blocks"], "0, 1, 48, 49")
+        self.assertEqual(graph["8"]["class_type"], "MiniMaxH3ReferenceToVideo")
+        self.assertEqual(graph["18"]["class_type"], "MiniMaxH3AddGuide")
+        self.assertEqual(graph["10"]["inputs"]["model"], ["40", 0])
+        self.assertEqual(graph["10"]["inputs"]["conditioning"], ["18", 0])
+        self.assertEqual(graph["11"]["inputs"]["sampler_name"], "res_multistep")
+        self.assertEqual(graph["12"]["inputs"]["steps"], 8)
+        self.assertEqual(graph["14"]["inputs"]["vae"], ["3", 0])
+        self.assertEqual(graph["16"]["inputs"]["chroma_subsampling"], "none")
+        self.assertNotIn("41", graph)
+
+        dense_graph = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="<Picture 1> smiles",
+            width=640,
+            height=1152,
+            length=124,
+            steps=8,
+            seed=99,
+            output_prefix="out/sharp_dense",
+            task="ref2va",
+            sharp_8step=True,
+            sol_attn=False,
+            ref_image_names=["face.png"],
+        )
+        self.assertNotIn("40", dense_graph)
+        self.assertEqual(dense_graph["10"]["inputs"]["model"], ["50", 0])
+
+    def test_codecopsd_extra_fp16_preset_only_swaps_vae_and_dense_blocks(self):
+        specs = INSTALLER.build_model_specs(
+            "int8",
+            include_turbo=False,
+            task="ref2va",
+            include_codecopsd=True,
+            use_fp16_video_vae=True,
+        )
+        self.assertIn(INSTALLER.VIDEO_VAE_FP16_NAME, specs)
+        self.assertIn(INSTALLER.PIKA_H3_FLEX_LORA_NAME, specs)
+        self.assertIn(INSTALLER.CODECOPSD_LORA_NAME, specs)
+        self.assertNotIn(INSTALLER.TAEH3_NAME, specs)
+        self.assertNotIn(INSTALLER.SOL_VIDEO_VAE_NAME, specs)
+
+        graph = PIPELINE.build_api_prompt(
+            precision="int8",
+            prompt="Portrait of <Picture 1> in <Picture 2>",
+            width=640,
+            height=1152,
+            length=243,
+            steps=6,
+            seed=123,
+            output_prefix="out/codecopsd_fp16",
+            task="ref2va",
+            codecopsd_extra=True,
+            use_fp16_vae=True,
+            sol_dense_blocks="0,1,47,48,49",
+            ref_image_names=["face.png", "dress.png"],
+        )
+        self.assertEqual(graph["3"]["inputs"]["vae_name"], INSTALLER.VIDEO_VAE_FP16_NAME)
+        self.assertNotIn("42", graph)
+        self.assertEqual(graph["8"]["class_type"], "CodecOPSDRef2VAEncode")
+        self.assertEqual(graph["8"]["inputs"]["vae"], ["3", 0])
+        self.assertEqual(graph["14"]["inputs"]["vae"], ["3", 0])
+        self.assertEqual(graph["40"]["class_type"], "BlockSparseAttention")
+        self.assertEqual(graph["40"]["inputs"]["dense_blocks"], "0, 1, 47, 48, 49")
+        self.assertEqual(graph["5"]["inputs"]["lora_name"], INSTALLER.PIKA_H3_FLEX_LORA_NAME)
+        self.assertEqual(graph["41"]["class_type"], "CodecOPSDLoRA")
+        self.assertEqual(graph["17"]["class_type"], "FastSaveVideoCodecOPSD")
+
+    def test_singularity_v13_ref2va_model_specs_and_workflows(self):
+        singularity_name = INSTALLER.SINGULARITY_V13_REF2VA_NAME
+        specs = INSTALLER.build_model_specs(
+            precision="int8",
+            include_turbo=False,
+            task="ref2va",
+            include_codecopsd=True,
+            use_fp16_video_vae=True,
+            ref2va_model="singularity_v1.3",
+        )
+        self.assertIn(singularity_name, specs)
+        self.assertEqual(specs[singularity_name][0], "diffusion_models")
+        self.assertIn("WarmBloodAban/Minimax-h3_Singularity/resolve/main/", specs[singularity_name][1])
+        self.assertNotIn("minimax_h3_ref2va_pruned_int8_convrot.safetensors", specs)
+
+        for kwargs in (
+            dict(codecopsd_extra=True, steps=6, use_fp16_vae=True),
+            dict(sharp_8step=True, steps=8),
+            dict(turbo=True, steps=8, turbo_lora_name=INSTALLER.TURBO_LORA_REF2V_8STEP_NAME),
+        ):
+            graph = PIPELINE.build_api_prompt(
+                precision="int8",
+                prompt="<Picture 1> walks gracefully",
+                width=640,
+                height=1152,
+                length=124,
+                seed=42,
+                output_prefix="out/singularity",
+                task="ref2va",
+                ref_image_names=["ref0.png"],
+                ref2va_model="singularity_v1.3",
+                **kwargs,
+            )
+            self.assertEqual(graph["1"]["class_type"], "UNETLoader")
+            self.assertEqual(graph["1"]["inputs"]["unet_name"], singularity_name)
+
+        with self.assertRaises(ValueError):
+            INSTALLER.resolve_ref2va_unet("int8", "unknown_model")
+
 
 if __name__ == "__main__":
     unittest.main()

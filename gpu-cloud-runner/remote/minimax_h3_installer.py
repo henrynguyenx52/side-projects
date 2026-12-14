@@ -46,6 +46,11 @@ TAEH3_NAME = "taeh3.safetensors"
 TAEH3_URL = f"https://github.com/madebyollin/taehv/raw/main/safetensors/{TAEH3_NAME}"
 SOL_VIDEO_VAE_NAME = "minimax_h3_sol_vae_fp16.safetensors"
 SOL_VIDEO_VAE_URL = f"{HF_BASE}/vae/{SOL_VIDEO_VAE_NAME}"
+SINGULARITY_V13_REF2VA_NAME = "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
+SINGULARITY_V13_REF2VA_URL = (
+    f"https://huggingface.co/WarmBloodAban/Minimax-h3_Singularity/resolve/main/{SINGULARITY_V13_REF2VA_NAME}"
+)
+VALID_REF2VA_MODELS = ("base", "singularity_v1.3")
 # Backward-compatible alias for existing callers/tests.
 TURBO_LORA_NAME = TURBO_LORA_FL2V_NAME
 TURBO_LORA_URL = TURBO_LORA_FL2V_URL
@@ -292,6 +297,19 @@ def resolve_precision(requested, cuda_version=None):
     return "int8" if parse_cuda_tuple(cuda_version) >= (13, 0) else "fp8"
 
 
+def resolve_ref2va_unet(precision="int8", ref2va_model="base"):
+    if precision not in PRECISION_PROFILES:
+        raise ValueError(f"Precision không hợp lệ: {precision}")
+    if ref2va_model not in VALID_REF2VA_MODELS:
+        raise ValueError(
+            f"ref2va_model không hợp lệ: {ref2va_model} (hỗ trợ: {', '.join(VALID_REF2VA_MODELS)})"
+        )
+    if ref2va_model == "singularity_v1.3":
+        return SINGULARITY_V13_REF2VA_NAME, SINGULARITY_V13_REF2VA_URL
+    name = PRECISION_PROFILES[precision]["ref2va"]
+    return name, f"{HF_BASE}/diffusion_models/{name}"
+
+
 def build_model_specs(
     precision="int8",
     include_turbo=True,
@@ -300,17 +318,29 @@ def build_model_specs(
     include_character_swap=False,
     turbo_steps=None,
     include_codecopsd=False,
+    use_fp16_video_vae=False,
+    ref2va_model="base",
 ):
     if precision not in PRECISION_PROFILES:
         raise ValueError(f"Precision không hợp lệ: {precision}")
     if task not in VALID_TASKS:
         raise ValueError(f"Task không hợp lệ: {task}")
+    if ref2va_model not in VALID_REF2VA_MODELS:
+        raise ValueError(
+            f"ref2va_model không hợp lệ: {ref2va_model} (hỗ trợ: {', '.join(VALID_REF2VA_MODELS)})"
+        )
     if include_codecopsd and task == "fl2va":
         raise ValueError("CodecOPSD Extra Accelerated chỉ hỗ trợ task ref2va hoặc all")
     profile = PRECISION_PROFILES[precision]
     selected_tasks = ("fl2va", "ref2va") if task == "all" else (task,)
-    need_standard_video_vae = (not include_codecopsd) or include_turbo or include_character_swap or task == "all"
-    video_vae_name = VIDEO_VAE_FP16_NAME if (include_character_swap and not include_turbo) else profile["video_vae"]
+    need_standard_video_vae = (
+        (not include_codecopsd) or include_turbo or include_character_swap or use_fp16_video_vae or task == "all"
+    )
+    video_vae_name = (
+        VIDEO_VAE_FP16_NAME
+        if (use_fp16_video_vae or (include_character_swap and not include_turbo))
+        else profile["video_vae"]
+    )
     specs = {
         TEXT_ENCODER_NAME: ("text_encoders", f"{HF_BASE}/text_encoders/{TEXT_ENCODER_NAME}"),
         AUDIO_VAE_NAME: ("vae", f"{HF_BASE}/vae/{AUDIO_VAE_NAME}"),
@@ -318,8 +348,12 @@ def build_model_specs(
     if need_standard_video_vae:
         specs[video_vae_name] = ("vae", f"{HF_BASE}/vae/{video_vae_name}")
     for item in selected_tasks:
-        diffusion_name = profile[item]
-        specs[diffusion_name] = ("diffusion_models", f"{HF_BASE}/diffusion_models/{diffusion_name}")
+        if item == "ref2va":
+            diffusion_name, diffusion_url = resolve_ref2va_unet(precision, ref2va_model)
+            specs[diffusion_name] = ("diffusion_models", diffusion_url)
+        else:
+            diffusion_name = profile[item]
+            specs[diffusion_name] = ("diffusion_models", f"{HF_BASE}/diffusion_models/{diffusion_name}")
         if include_turbo:
             if item == "fl2va":
                 specs[TURBO_LORA_FL2V_NAME] = ("loras", TURBO_LORA_FL2V_URL)
@@ -336,8 +370,9 @@ def build_model_specs(
     if include_codecopsd:
         specs[PIKA_H3_FLEX_LORA_NAME] = ("loras", PIKA_H3_FLEX_LORA_URL)
         specs[CODECOPSD_LORA_NAME] = ("loras", CODECOPSD_LORA_URL)
-        specs[TAEH3_NAME] = ("vae_approx", TAEH3_URL)
-        specs[SOL_VIDEO_VAE_NAME] = ("vae", SOL_VIDEO_VAE_URL)
+        if not use_fp16_video_vae:
+            specs[TAEH3_NAME] = ("vae_approx", TAEH3_URL)
+            specs[SOL_VIDEO_VAE_NAME] = ("vae", SOL_VIDEO_VAE_URL)
     return specs
 
 
@@ -1056,9 +1091,10 @@ def _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=False):
         tools_future.result()
 
 
-def _finish_python_and_sage(comfyui, timings, include_codecopsd=False):
+def _finish_python_and_sage(comfyui, timings, include_codecopsd=False, require_sparse_attention=False):
+    need_sparse = bool(include_codecopsd or require_sparse_attention)
     with record_stage(timings, "dependencies_pip"):
-        ensure_comfyui_requirements(comfyui, require_sparse_attention=include_codecopsd)
+        ensure_comfyui_requirements(comfyui, require_sparse_attention=need_sparse)
         if include_codecopsd:
             ensure_codecopsd_custom_node(comfyui, sys.executable)
     emit_progress(18, "Cài & kiểm tra SageAttention song song lúc tải model")
@@ -1066,11 +1102,12 @@ def _finish_python_and_sage(comfyui, timings, include_codecopsd=False):
         return install_sageattention(sys.executable)
 
 
-def use_installed_setup(comfyui, precision, model_options):
+def use_installed_setup(comfyui, precision, model_options, require_sparse_attention=False):
     hint = 'Tắt “Chạy thẳng (bỏ qua setup)” rồi chạy lại.'
     emit_progress(43, "Dùng setup MiniMax H3 có sẵn")
     include_codecopsd = model_options["include_codecopsd"]
-    if not environment_ready(comfyui, require_sparse_attention=include_codecopsd) or not shutil.which("ffprobe"):
+    need_sparse = bool(include_codecopsd or require_sparse_attention)
+    if not environment_ready(comfyui, require_sparse_attention=need_sparse) or not shutil.which("ffprobe"):
         raise RuntimeError(f"ComfyUI tại {comfyui} hoặc ffmpeg/ffprobe chưa sẵn sàng. {hint}")
     codecopsd_node = comfyui / "custom_nodes" / "ComfyUI-CodecOPSD" / "nodes.py"
     if include_codecopsd and not codecopsd_node.is_file():
@@ -1123,6 +1160,9 @@ def install_all(
     include_character_swap=False,
     turbo_steps=None,
     include_codecopsd=False,
+    use_fp16_video_vae=False,
+    require_sparse_attention=False,
+    ref2va_model="base",
     task="fl2va",
     timings=None,
     skip_setup=False,
@@ -1134,16 +1174,19 @@ def install_all(
         include_character_swap=include_character_swap,
         turbo_steps=turbo_steps,
         include_codecopsd=include_codecopsd,
+        use_fp16_video_vae=use_fp16_video_vae,
+        ref2va_model=ref2va_model,
     )
+    need_sparse = bool(include_codecopsd or require_sparse_attention)
     if skip_setup:
-        return use_installed_setup(comfyui, precision, model_options)
+        return use_installed_setup(comfyui, precision, model_options, require_sparse_attention=need_sparse)
     if timings is None:
         timings = {}
     reexec_with_torch_python_if_available()
     comfyui.parent.mkdir(parents=True, exist_ok=True)
     with (comfyui.parent / f".{comfyui.name}-minimax-h3-setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=include_codecopsd)
+        _prepare_runtime_and_repo(comfyui, timings, require_sparse_attention=need_sparse)
         cuda_info = detect_cuda_environment(sys.executable)
         resolved_precision = resolve_precision(precision, cuda_info.get("cuda"))
         models = build_model_specs(resolved_precision, **model_options)
@@ -1164,7 +1207,7 @@ def install_all(
                 return download_models(comfyui, models)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            python_future = pool.submit(_finish_python_and_sage, comfyui, timings, include_codecopsd)
+            python_future = pool.submit(_finish_python_and_sage, comfyui, timings, include_codecopsd, need_sparse)
             download_future = pool.submit(run_download_track)
             sage_ok = python_future.result()
             results = download_future.result()

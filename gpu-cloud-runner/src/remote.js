@@ -173,6 +173,10 @@ const VIDEO_API_MODELS = {
   minimax_h3_ref2va: { preset: 'minimax_h3_ref2va', task: 'ref2va', turbo: false, modelId: 'minimax-h3-ref2va' },
   'minimax-h3-codecopsd-extra': { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
   minimax_h3_codecopsd_extra: { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
+  'minimax-h3-codecopsd-extra-fp16': { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd-extra-fp16' },
+  minimax_h3_codecopsd_extra_fp16: { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd_extra_fp16' },
+  'minimax-h3-ref2va-8step-sol-fp16': { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
+  minimax_h3_ref2va_8step_sol_fp16: { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
 };
 
 export function normalizeVideoApiModel(modelId) {
@@ -180,7 +184,7 @@ export function normalizeVideoApiModel(modelId) {
   const matched = VIDEO_API_MODELS[raw];
   if (matched) return { ...matched };
   throw new Error(
-    `Model không được hỗ trợ: ${modelId}. Chọn minimax-h3-fl2va-turbo, minimax-h3-fl2va, minimax-h3-ref2va-turbo, minimax-h3-ref2va-turbo-8step, minimax-h3-ref2va hoặc minimax-h3-codecopsd-extra`,
+    `Model không được hỗ trợ: ${modelId}. Chọn minimax-h3-fl2va-turbo, minimax-h3-fl2va, minimax-h3-ref2va-turbo, minimax-h3-ref2va-turbo-8step, minimax-h3-ref2va, minimax-h3-codecopsd-extra hoặc minimax-h3-ref2va-8step-sol-fp16`,
   );
 }
 
@@ -190,8 +194,11 @@ export function buildMiniMaxH3CommandTemplate({
   turbo = true,
   turboSteps = null,
   codecopsdExtra = false,
+  sharp8Step = false,
   codecopsdEnabled = true,
   solAttn = true,
+  solDenseBlocks = '',
+  fp16Vae = false,
   codecPruning = 'default',
   dropRate = 66,
   pictureSize = 'adjusted',
@@ -201,6 +208,7 @@ export function buildMiniMaxH3CommandTemplate({
   generateAudio = true,
   keepVideoAudio = false,
   precision = 'auto',
+  ref2vaModel = 'base',
   ratio = '',
   refSize = 'max',
   guideFirst = false,
@@ -211,6 +219,9 @@ export function buildMiniMaxH3CommandTemplate({
   upscalePreset = 'none',
   upscaleShortEdge = 0,
   upscalePreserveNative = false,
+  upscaleRtxQuality = 'ultra',
+  upscaleRtxSize = 'short-edge',
+  upscaleRtxSharpen = false,
 } = {}) {
   const numericDuration = Number(duration);
   if (!Number.isFinite(numericDuration) || numericDuration < 1 || numericDuration > 20) {
@@ -219,6 +230,9 @@ export function buildMiniMaxH3CommandTemplate({
   const cleanTask = task === 'ref2va' ? 'ref2va' : 'fl2va';
   if (codecopsdExtra && cleanTask !== 'ref2va') {
     throw new Error('codecopsdExtra chỉ hỗ trợ task ref2va');
+  }
+  if (sharp8Step && cleanTask !== 'ref2va') {
+    throw new Error('sharp8Step chỉ hỗ trợ task ref2va');
   }
   const cleanPrecision = ['auto', 'int8', 'fp8'].includes(precision) ? precision : 'auto';
   const cleanRefSize = refSize === 'match' ? 'match' : 'max';
@@ -233,12 +247,21 @@ export function buildMiniMaxH3CommandTemplate({
   ];
   if (codecopsdExtra) {
     parts.push('--codecopsd-extra');
+  } else if (sharp8Step) {
+    parts.push('--sharp-8step');
   } else if (turbo) {
     parts.push(cleanTask === 'ref2va' && Number(turboSteps) === 8 ? '--turbo-8step' : '--turbo');
   }
   parts.push(`--precision ${cleanPrecision}`);
   if (cleanTask === 'ref2va') {
+    if (ref2vaModel === 'singularity_v1.3') {
+      parts.push('--ref2va-model singularity_v1.3');
+    }
     if (codecopsdExtra) {
+      if (fp16Vae) parts.push('--fp16-vae');
+      if (solDenseBlocks && String(solDenseBlocks).trim()) {
+        parts.push(`--sol-dense-blocks ${shellQuote(String(solDenseBlocks).trim())}`);
+      }
       if (!codecopsdEnabled) parts.push('--no-codecopsd');
       if (!solAttn) parts.push('--no-sol-attn');
       if (['default', 'priority', 'threshold', 'off'].includes(codecPruning) && codecPruning !== 'default') {
@@ -261,6 +284,7 @@ export function buildMiniMaxH3CommandTemplate({
       if (!generateAudio) parts.push('--no-audio');
     } else {
       parts.push(`--ref-size ${cleanRefSize}`);
+      if (sharp8Step && !solAttn) parts.push('--no-sol-attn');
       if (guideFirst) parts.push('--guide-first');
     }
     if (hasVideos) {
@@ -289,6 +313,15 @@ export function buildMiniMaxH3CommandTemplate({
       parts.push(`--upscale-short-edge ${Math.round(numericShortEdge)}`);
     }
     if (upscalePreserveNative) parts.push('--upscale-preserve-native');
+  } else if (upscalePreset === 'rtx_vsr_upscale') {
+    parts.push('--upscale-preset rtx_vsr_upscale');
+    if (['ultra', 'high'].includes(upscaleRtxQuality) && upscaleRtxQuality !== 'ultra') {
+      parts.push(`--upscale-rtx-quality ${upscaleRtxQuality}`);
+    }
+    if (['short-edge', 'portrait', '2x'].includes(upscaleRtxSize) && upscaleRtxSize !== 'short-edge') {
+      parts.push(`--upscale-rtx-size ${upscaleRtxSize}`);
+    }
+    if (upscaleRtxSharpen) parts.push('--upscale-rtx-sharpen');
   }
   parts.push('--output-dir {output_dir}');
   return `${selector}; ${parts.join(' ')}`;

@@ -131,10 +131,16 @@
                 cao hơn)</option>
               <option value="minimax_h3_codecopsd_extra">MiniMax H3 Ref2VA · CodecOPSD Extra (6 steps · Thay nền +
                 Audio)</option>
+              <option value="minimax_h3_codecopsd_extra_fp16">MiniMax H3 Ref2VA · CodecOPSD Extra Nét (6 steps · VAE
+                FP16 + Dense cuối)</option>
+              <option value="minimax_h3_ref2va_8step_sol_fp16">MiniMax H3 Ref2VA · 8 steps Nét (Sol-Attn + VAE FP16 +
+                Audio)</option>
               <option value="minimax_h3_ref2va">MiniMax H3 Ref2VA · 20 steps + Audio (Khoá nhân vật · &lt;Picture N&gt;)
               </option>
               <option value="minimax_h3_character_swap">MiniMax H3 Character Swap · Giữ đồ vật + Audio (8 steps)
               </option>
+              <option value="h3_facerefine_plus">H3 FaceRefine Plus · V1 / V2 (Phục hồi mặt · MiniMax H3)</option>
+              <option value="facefusion_hyperswap">FaceFusion HyperSwap 256 · Phục hồi mặt siêu nhanh (1–10 video)</option>
               <option value="seedvr2_upscale">SeedVR2 Upscale · 7B INT8 ConvRot + Audio (1–10 video)</option>
               <option value="flashvsr_upscale">FlashVSR v1.1 · Tiny Long + Audio (1–10 video)</option>
               <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot ComfyUI + Audio (1–10 video)</option>
@@ -177,6 +183,13 @@
                 <option value="">Theo ảnh gốc</option>
               </select>
             </label>
+            <label class="field hidden" id="minimax-ref2va-model-wrap">
+              <span>Model nền (UNET Ref2VA)</span>
+              <select id="minimax-ref2va-model">
+                <option value="base" selected>Base chính thức (minimax_h3_ref2va_pruned_int8_convrot)</option>
+                <option value="singularity_v1.3">Singularity v1.3 · Pruned INT8 (Nét mặt &amp; da tự nhiên hơn · ~21 GB)</option>
+              </select>
+            </label>
             <label class="aigc-option minimax-guide-option hidden" id="minimax-guide-wrap">
               <input type="checkbox" id="minimax-guide-first" />
               <span><strong>Ghim Frame 0 (--guide-first)</strong><small>Chỉ bật nếu &lt;Picture 1&gt; là khung hình mở
@@ -188,9 +201,10 @@
                   mặt nhựa (fal/MiniMax-H3-Realism-People-LoRA).</small></span>
             </label>
             <label class="field">
-              <span>Auto-upscale sau khi tạo (RelayVSR X2)</span>
+              <span>Auto-upscale sau khi tạo</span>
               <select id="minimax-upscale-preset">
                 <option value="none" selected>Tắt (Giữ video gốc H3)</option>
+                <option value="rtx_vsr_upscale">NVIDIA RTX VSR · Siêu nhanh (VFX · Ultra/High)</option>
                 <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot (ComfyUI · khuyên dùng L4)</option>
                 <option value="relayvsr_x2_original">RelayVSR X2 · Original BF16 (LightX2V)</option>
               </select>
@@ -202,6 +216,30 @@
                 <option value="1080">1080p Full HD (Lanczos · 1080×1920)</option>
               </select>
             </label>
+            <div class="minimax-options hidden" id="minimax-rtx-vsr-wrap">
+              <label class="field">
+                <span>Chất lượng RTX VSR</span>
+                <select id="minimax-rtx-vsr-quality">
+                  <option value="ultra" selected>Ultra (như workflow mẫu)</option>
+                  <option value="high">High</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Độ phân giải xuất RTX VSR</span>
+                <select id="minimax-rtx-vsr-size">
+                  <option value="short-edge" selected>Cạnh ngắn 1080 px · Giữ tỷ lệ gốc</option>
+                  <option value="portrait">1072×1920 · Crop giữa như workflow mẫu</option>
+                  <option value="2x">Gấp đôi kích thước · Giữ tỷ lệ gốc</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Làm nét sau RTX VSR</span>
+                <select id="minimax-rtx-vsr-sharpen">
+                  <option value="off" selected>Tắt</option>
+                  <option value="light">Nhẹ</option>
+                </select>
+              </label>
+            </div>
             <div class="minimax-options hidden" id="codecopsd-options">
               <label class="field">
                 <span>Kích thước ảnh tham chiếu</span>
@@ -388,6 +426,103 @@
               <select id="rtx-vsr-sharpen">
                 <option value="off" selected>Tắt</option>
                 <option value="light">Nhẹ</option>
+              </select>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="h3fr-plus-options">
+            <label class="field">
+              <span>Chế độ FaceRefine Plus</span>
+              <select id="h3fr-mode">
+                <option value="v1" selected>V1 · 1–3 ảnh ref + Flow Lock + Stitch Plus + Tone Match (Ổn định nhất · không cần SAM3)</option>
+                <option value="v2_face">V2 (Face) · SAM3 mặt + FaceMaskToLatent (Tái tạo riêng vùng mặt)</option>
+                <option value="v2_face_hair">V2 (Face + Hair) · SAM3 mặt &amp; tóc + FaceMaskToLatent</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Denoise</span>
+              <select id="h3fr-denoise">
+                <option value="0.30">0.30 (Nhẹ · giữ sát biểu cảm gốc · mặc định V1)</option>
+                <option value="0.35" selected>0.35 (Cân bằng cho V1)</option>
+                <option value="0.40">0.40 (Trung bình)</option>
+                <option value="0.45">0.45 (Mạnh hơn cho mặt mờ)</option>
+                <option value="0.50">0.50 (Mặc định V2 · tái tạo mạnh vùng mặt)</option>
+                <option value="0.55">0.55 (Mặt rất nhỏ/mờ)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Kích thước crop mặt (canvas)</span>
+              <select id="h3fr-canvas">
+                <option value="512" selected>512 × 512 (Nhanh trên L4 · khuyên dùng)</option>
+                <option value="768">768 × 768 (Chi tiết cao hơn · chậm hơn ~2×)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Số bước Turbo</span>
+              <select id="h3fr-steps">
+                <option value="4" selected>4 steps · Turbo (Nhanh nhất)</option>
+                <option value="8">8 steps · Turbo 768p (Chi tiết cao hơn)</option>
+              </select>
+            </label>
+            <label class="aigc-option">
+              <input type="checkbox" id="h3fr-flow-lock" checked />
+              <span><strong>Flow Lock (chống trượt / wobble mặt)</strong><small>Khoá ổn định chuyển động viền mặt bằng DIS optical flow.</small></span>
+            </label>
+            <label class="aigc-option">
+              <input type="checkbox" id="h3fr-tone-match" checked />
+              <span><strong>Tone Match (khớp màu da với video gốc)</strong><small>Cân chỉnh màu Lab giữa vùng mặt phục hồi và khung gốc.</small></span>
+            </label>
+            <label class="aigc-option">
+              <input type="checkbox" id="h3fr-v2-enhance" />
+              <span><strong>V2 Perfect Enhance (DifferentialDiffusion + VOSR2 1x)</strong><small>Áp dụng cho Mode V2: thêm DifferentialDiffusion làm mượt biên mask SAM 3.1 và pass 2 VOSR2 (1x wavelet) làm nét viền môi, mắt, răng trước khi ghép (lần đầu tải ~7 GB VOSR2).</small></span>
+            </label>
+          </div>
+          <div class="minimax-options hidden" id="facefusion-options">
+            <label class="field">
+              <span>Model HyperSwap 256</span>
+              <select id="ff-swapper-model">
+                <option value="hyperswap_1a_256" selected>HyperSwap 1A 256 · Cân bằng (Khuyên dùng)</option>
+                <option value="hyperswap_1b_256">HyperSwap 1B 256 · Bám nét gốc mạnh hơn</option>
+                <option value="hyperswap_1c_256">HyperSwap 1C 256 · Giữ cấu trúc cao</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Pixel Boost</span>
+              <select id="ff-pixel-boost">
+                <option value="512x512" selected>512×512 · Khuyên dùng cho video đã upscale</option>
+                <option value="256x256">256×256 · Nhanh nhất cho video gốc 640p/768p</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Face Enhancer (làm nét mắt / răng / da)</span>
+              <select id="ff-enhancer-model">
+                <option value="gfpgan_1.4" selected>GFPGAN 1.4 · Tự nhiên, nhanh</option>
+                <option value="gpen_bfr_512">GPEN BFR 512 · Chi tiết cao hơn</option>
+                <option value="none">Tắt · Chỉ chạy HyperSwap 256</option>
+              </select>
+            </label>
+            <label class="field" id="ff-enhancer-blend-wrap">
+              <span>Độ trộn Face Enhancer</span>
+              <select id="ff-enhancer-blend">
+                <option value="35">35% · Nhẹ, hoà sát độ nét phần thân</option>
+                <option value="45" selected>45% · Cân bằng (Khuyên dùng)</option>
+                <option value="60">60% · Nét rõ hơn</option>
+                <option value="80">80% · Nét mạnh</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Mask chống che khuất (tay chạm mặt / cằm)</span>
+              <select id="ff-occluder-model">
+                <option value="xseg_1" selected>XSeg 1 · Bảo vệ tay / tóc che mặt (Khuyên dùng)</option>
+                <option value="xseg_2">XSeg 2</option>
+                <option value="none">Tắt · Chỉ dùng Box mask</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Làm mềm viền mask (Mask Blur)</span>
+              <select id="ff-mask-blur">
+                <option value="0.30">0.30 · Viền gọn</option>
+                <option value="0.35" selected>0.35 · Cân bằng (Khuyên dùng)</option>
+                <option value="0.45">0.45 · Chuyển màu da cổ/má mềm hơn</option>
               </select>
             </label>
           </div>

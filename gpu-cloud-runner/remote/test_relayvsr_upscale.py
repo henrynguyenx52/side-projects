@@ -232,6 +232,66 @@ class RelayVSRUpscalePipelineTest(unittest.TestCase):
         self.assertEqual(parsed.upscale_short_edge, 1080)
         self.assertTrue(parsed.upscale_preserve_native)
 
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "minimax_h3_pipeline.py",
+                "--comfyui",
+                "/workspace/ComfyUI",
+                "--output-dir",
+                "/tmp/out",
+                "--upscale-preset",
+                "rtx_vsr_upscale",
+                "--upscale-rtx-quality",
+                "high",
+                "--upscale-rtx-size",
+                "2x",
+                "--upscale-rtx-sharpen",
+            ],
+        ):
+            rtx_parsed = H3.parse_args()
+        self.assertEqual(rtx_parsed.upscale_preset, "rtx_vsr_upscale")
+        self.assertEqual(rtx_parsed.upscale_rtx_quality, "high")
+        self.assertEqual(rtx_parsed.upscale_rtx_size, "2x")
+        self.assertTrue(rtx_parsed.upscale_rtx_sharpen)
+
+    def test_minimax_h3_rtx_vsr_auto_upscale_runs_isolated_subprocess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_video = tmp_path / "clip.mp4"
+            src_video.write_bytes(b"src")
+            stage_dir = tmp_path / ".upscale_stage"
+            stage_dir.mkdir()
+            captured_cmds = []
+
+            def fake_run(cmd, check=False):
+                captured_cmds.append((cmd, check))
+                (stage_dir / "clip_rtx-vsr.mp4").write_bytes(b"upscaled")
+                (stage_dir / "run-report.json").write_text(
+                    '{"upscaler": "NVIDIA RTX Video Super Resolution", "outputs": ["clip_rtx-vsr.mp4"]}\n',
+                    encoding="utf-8",
+                )
+
+            with patch.object(H3.subprocess, "run", side_effect=fake_run):
+                report = H3.run_rtx_vsr_auto_upscale(
+                    [src_video],
+                    stage_dir,
+                    quality="high",
+                    size="portrait",
+                    sharpen=True,
+                )
+
+            self.assertEqual(report["outputs"], ["clip_rtx-vsr.mp4"])
+            self.assertEqual(len(captured_cmds), 1)
+            cmd, check = captured_cmds[0]
+            self.assertTrue(check)
+            self.assertEqual(Path(cmd[1]).name, "rtx_vsr_upscale_pipeline.py")
+            self.assertIn("--quality", cmd)
+            self.assertEqual(cmd[cmd.index("--quality") + 1], "high")
+            self.assertEqual(cmd[cmd.index("--size") + 1], "portrait")
+            self.assertIn("--sharpen", cmd)
+
     def test_lightx2v_relayvsr_packages_include_unconditional_imports(self):
         mods = {mod for mod, _pkg in RELAYVSR.LIGHTX2V_RELAYVSR_PACKAGES}
         self.assertIn("gguf", mods)
@@ -268,6 +328,111 @@ class RelayVSRUpscalePipelineTest(unittest.TestCase):
             self.assertFalse(shadowed.exists())
             self.assertEqual(calls[0][:3], ["uv", "venv", "--seed"])
             self.assertEqual(calls[1][1:4], ["-m", "pip", "install"])
+
+    def test_build_relayvsr_job_tag_avoids_upscale_stage_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_a = Path(tmp) / "13-12-2026-17-10" / "output" / ".upscale_stage"
+            stage_b = Path(tmp) / "13-12-2026-17-26" / "output" / ".upscale_stage"
+            standalone = Path(tmp) / "13-12-2026-17-40" / "output"
+
+            tag_a1 = RELAYVSR.build_relayvsr_job_tag(stage_a)
+            tag_a2 = RELAYVSR.build_relayvsr_job_tag(stage_a)
+            tag_b = RELAYVSR.build_relayvsr_job_tag(stage_b)
+            tag_standalone = RELAYVSR.build_relayvsr_job_tag(standalone)
+
+            self.assertTrue(tag_a1.startswith("13-12-2026-17-10-"))
+            self.assertTrue(tag_b.startswith("13-12-2026-17-26-"))
+            self.assertTrue(tag_standalone.startswith("13-12-2026-17-40-"))
+            self.assertNotEqual(tag_a1, tag_a2)
+            self.assertNotEqual(tag_a1, "output")
+
+    def test_run_int8_convrot_preset_isolates_consecutive_auto_upscale_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comfyui = tmp_path / "ComfyUI"
+            (comfyui / "input").mkdir(parents=True)
+            (comfyui / "output").mkdir(parents=True)
+
+            # Pre-seed the legacy colliding directory to ensure old files are never picked up.
+            legacy_dir = comfyui / "output" / "gpu-cloud-runner" / "output" / "relayvsr_item_01"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "clip_relayvsr_x2_00001_.mp4").write_bytes(b"stale-job-1-bytes")
+
+            src_metrics = {
+                "width": 576,
+                "height": 768,
+                "fps": 24.0,
+                "frame_count": 362,
+                "duration_seconds": 15.083,
+                "has_audio": True,
+            }
+            out_metrics = {
+                "width": 1152,
+                "height": 1536,
+                "fps": 24.0,
+                "frame_count": 362,
+                "duration_seconds": 15.083,
+                "has_audio": True,
+            }
+
+            class FakeProc:
+                def poll(self):
+                    return None
+
+            def run_job(job_name, expected_payload):
+                stage_dir = tmp_path / job_name / "output" / ".upscale_stage"
+                stage_dir.mkdir(parents=True)
+                src_video = tmp_path / job_name / "output" / "clip.mp4"
+                src_video.write_bytes(b"src-" + expected_payload)
+
+                def fake_run_api(_port, api_prompt, **_kwargs):
+                    prefix = api_prompt["9"]["inputs"]["filename_prefix"]
+                    out_file = comfyui / "output" / f"{prefix}_00001_.mp4"
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(expected_payload)
+
+                def fake_probe(path):
+                    return src_metrics if Path(path) == src_video else out_metrics
+
+                args = type(
+                    "Args",
+                    (),
+                    {
+                        "seed": 42,
+                        "port": 8191,
+                        "detail": 1.0,
+                        "short_edge": 0,
+                        "output_resolution": "",
+                        "preserve_native": False,
+                    },
+                )()
+
+                with patch.object(
+                    RELAYVSR,
+                    "ensure_int8_environment",
+                    return_value={"sageattention": True, "cuda_info": {"vram_gib": 22.0}, "models": [], "cold_start": False},
+                ), patch.object(RELAYVSR.installer, "detect_system_ram_gib", return_value=52.0), patch.object(
+                    RELAYVSR, "verify_available_vram", return_value={"used_mib": 10.0}
+                ), patch.object(RELAYVSR.h3, "reserve_port", return_value=8191), patch.object(
+                    RELAYVSR.h3, "start_comfyui", return_value=(FakeProc(), None)
+                ), patch.object(RELAYVSR, "validate_comfyui_object_info"), patch.object(
+                    RELAYVSR.h3, "run_api_prompt", side_effect=fake_run_api
+                ), patch.object(RELAYVSR, "probe_video_metrics", side_effect=fake_probe), patch.object(
+                    RELAYVSR, "release_comfyui_memory"
+                ), patch.object(RELAYVSR.h3, "stop_comfyui"):
+                    report = RELAYVSR.run_int8_convrot_preset(args, [src_video], comfyui, stage_dir, {})
+
+                produced = stage_dir / report["outputs"][0]
+                return produced.read_bytes()
+
+            bytes_job1 = run_job("13-12-2026-17-10", b"upscaled-job-1")
+            bytes_job2 = run_job("13-12-2026-17-26", b"upscaled-job-2")
+
+            self.assertEqual(bytes_job1, b"upscaled-job-1")
+            self.assertEqual(bytes_job2, b"upscaled-job-2")
+            # Per-job temporary output folders under ComfyUI/output/gpu-cloud-runner are cleaned up.
+            remaining = [p.name for p in (comfyui / "output" / "gpu-cloud-runner").iterdir()]
+            self.assertEqual(remaining, ["output"])
 
 
 if __name__ == "__main__":
