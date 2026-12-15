@@ -415,4 +415,17 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate support sharp 8-s
     ref2vaModel: 'singularity_v1.3',
   });
   assert.doesNotMatch(fl2vaIgnoresRef2vaModel, /--ref2va-model/);
+
+  const codecopsdDefaultNoFaceFusion = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+  });
+  assert.doesNotMatch(codecopsdDefaultNoFaceFusion, /--facefusion-hyperswap/);
+
+  const codecopsdWithFaceFusion = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    facefusionHyperswap: true,
+  });
+  assert.match(codecopsdWithFaceFusion, /--codecopsd-extra .*--facefusion-hyperswap --output-dir/);
 });

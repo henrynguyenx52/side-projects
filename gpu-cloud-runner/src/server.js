@@ -689,6 +689,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
     const gpuVideoEncode = req.body?.gpuVideoEncode !== false && req.body?.gpuVideoEncode !== 'false';
     const generateAudio = req.body?.generateAudio !== false && req.body?.generateAudio !== 'false';
     const keepVideoAudio = req.body?.keepVideoAudio === true || req.body?.keepVideoAudio === 'true';
+    const facefusionHyperswap = req.body?.facefusionHyperswap === true || req.body?.facefusionHyperswap === 'true';
     const startSeconds = req.body?.start ?? 0;
     const upscalePreset = req.body?.upscalePreset ?? 'none';
     const upscaleShortEdge = req.body?.upscaleShortEdge ?? 0;
@@ -729,6 +730,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       gpuVideoEncode,
       generateAudio,
       keepVideoAudio,
+      facefusionHyperswap,
       precision,
       ref2vaModel,
       ratio,
@@ -1068,6 +1070,7 @@ async function runJob(job) {
       await uploadToJob(minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
       await uploadToJob(relayvsrUpscalePipelinePath, `${job.remoteJobDir}/relayvsr_upscale_pipeline.py`);
       await uploadToJob(rtxVsrUpscalePipelinePath, `${job.remoteJobDir}/rtx_vsr_upscale_pipeline.py`);
+      await uploadToJob(faceFusionHyperSwapPipelinePath, `${job.remoteJobDir}/facefusion_hyperswap_pipeline.py`);
     } else if (minimaxH3SwapPresets.includes(job.preset)) {
       runner = `${job.remoteJobDir}/minimax_h3_character_swap_pipeline.py`;
       log(job, 'Upload pipeline và installer MiniMax H3 Character Swap bằng native SCP');

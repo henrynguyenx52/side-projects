@@ -1400,6 +1400,7 @@ def parse_args():
     parser.add_argument("--upscale-rtx-quality", choices=["ultra", "high"], default="ultra")
     parser.add_argument("--upscale-rtx-size", choices=["short-edge", "portrait", "2x"], default="short-edge")
     parser.add_argument("--upscale-rtx-sharpen", action="store_true")
+    parser.add_argument("--facefusion-hyperswap", action="store_true")
     return parser.parse_args()
 
 
@@ -1502,6 +1503,10 @@ def main():
         raise RuntimeError("CodecOPSD Extra Accelerated không hỗ trợ --guide-first (MiniMaxH3AddGuide)")
     if args.ref2va_model != "base" and args.task != "ref2va":
         raise RuntimeError("--ref2va-model chỉ hỗ trợ --task ref2va")
+    if args.facefusion_hyperswap and not codecopsd_extra:
+        raise RuntimeError("--facefusion-hyperswap chỉ hỗ trợ chế độ CodecOPSD Extra (--codecopsd-extra)")
+    if args.facefusion_hyperswap and not image_paths:
+        raise RuntimeError("--facefusion-hyperswap cần ít nhất 1 ảnh nhân vật tham chiếu (--images)")
 
     use_turbo = bool(args.turbo or args.turbo_8step or sharp_8step) and not codecopsd_extra
     use_ref2v_8step = bool((args.turbo_8step or sharp_8step) and args.task == "ref2va")
@@ -1713,6 +1718,7 @@ def main():
                 print(f"Thu output: {destination.name} ({destination.stat().st_size / 2**20:.1f} MiB)", flush=True)
 
         upscale_report = None
+        upscaled_outputs = []
         if args.upscale_preset != "none" and outputs:
             import relayvsr_upscale_pipeline as relayvsr
 
@@ -1767,12 +1773,56 @@ def main():
                         dest_up = output_dir / upscaled_name
                         shutil.copy2(src_up, dest_up)
                         outputs.append(dest_up.name)
+                        upscaled_outputs.append(dest_up.name)
                 for diag in ("comfyui.log", "relayvsr-api-prompt.json"):
                     diag_src = stage_dir / diag
                     if diag_src.is_file():
                         shutil.copy2(diag_src, output_dir / f"upscale-{diag}")
             finally:
                 shutil.rmtree(stage_dir, ignore_errors=True)
+
+        facefusion_report = None
+        if args.facefusion_hyperswap and outputs:
+            import facefusion_hyperswap_pipeline as facefusion_hyperswap
+            import relayvsr_upscale_pipeline as relayvsr
+
+            if process is not None:
+                emit_progress(92, "Giải phóng VRAM MiniMax H3 trước khi chạy FaceFusion HyperSwap 256")
+                relayvsr.release_comfyui_memory(port)
+                stop_comfyui(process, log_file)
+                process = None
+                log_file = None
+                for temp_path in copied_inputs:
+                    temp_path.unlink(missing_ok=True)
+                copied_inputs.clear()
+                relayvsr.release_local_cuda_cache()
+
+            ff_targets = upscaled_outputs if upscaled_outputs else list(outputs)
+            ff_input_videos = [output_dir / name for name in ff_targets]
+            ff_stage_dir = output_dir / ".facefusion_stage"
+            ff_stage_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                ff_argv = [
+                    "--inputs",
+                    *[str(path) for path in ff_input_videos],
+                    "--source-paths",
+                    str(image_paths[0]),
+                    "--output-dir",
+                    str(ff_stage_dir),
+                ]
+                with installer.record_stage(timings, "facefusion_hyperswap"):
+                    facefusion_report = facefusion_hyperswap.main(ff_argv)
+                for ff_name in facefusion_report.get("outputs", []):
+                    src_ff = ff_stage_dir / ff_name
+                    if src_ff.is_file():
+                        dest_ff = output_dir / ff_name
+                        shutil.copy2(src_ff, dest_ff)
+                        outputs.append(dest_ff.name)
+                ff_report_src = ff_stage_dir / "run-report.json"
+                if ff_report_src.is_file():
+                    shutil.copy2(ff_report_src, output_dir / "facefusion-run-report.json")
+            finally:
+                shutil.rmtree(ff_stage_dir, ignore_errors=True)
 
         report = {
             "task": args.task,
@@ -1819,6 +1869,8 @@ def main():
             "guide_first": bool(args.guide_first) if args.task == "ref2va" else False,
             "upscale_preset": args.upscale_preset,
             "upscale_report": upscale_report,
+            "facefusion_hyperswap": bool(args.facefusion_hyperswap),
+            "facefusion_report": facefusion_report,
             "outputs": outputs,
             "timings_seconds": timings,
             "codecopsd_metrics": parse_codecopsd_stage_logs(comfy_log) if codecopsd_extra else {},

@@ -1096,6 +1096,235 @@ class MiniMaxH3CodecOPSDExtraTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             INSTALLER.resolve_ref2va_unet("int8", "unknown_model")
 
+    def test_codecopsd_facefusion_hyperswap_flag_and_validation(self):
+        with patch.object(
+            sys,
+            "argv",
+            ["minimax_h3_pipeline.py", "--comfyui", "/workspace/ComfyUI", "--output-dir", "/tmp/out", "--task", "ref2va", "--codecopsd-extra"],
+        ):
+            default_args = PIPELINE.parse_args()
+        self.assertFalse(default_args.facefusion_hyperswap)
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "minimax_h3_pipeline.py",
+                "--comfyui",
+                "/workspace/ComfyUI",
+                "--output-dir",
+                "/tmp/out",
+                "--task",
+                "ref2va",
+                "--codecopsd-extra",
+                "--facefusion-hyperswap",
+            ],
+        ):
+            enabled_args = PIPELINE.parse_args()
+        self.assertTrue(enabled_args.facefusion_hyperswap)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comfy_dir = tmp_path / "ComfyUI"
+            out_dir = tmp_path / "out"
+            img_path = tmp_path / "ref1.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui",
+                    str(comfy_dir),
+                    "--output-dir",
+                    str(out_dir),
+                    "--task",
+                    "ref2va",
+                    "--images",
+                    str(img_path),
+                    "--facefusion-hyperswap",
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "--codecopsd-extra"):
+                    PIPELINE.main()
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui",
+                    str(comfy_dir),
+                    "--output-dir",
+                    str(out_dir),
+                    "--task",
+                    "ref2va",
+                    "--codecopsd-extra",
+                    "--prompt",
+                    "A person smiling",
+                    "--facefusion-hyperswap",
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "--images"):
+                    PIPELINE.main()
+
+    def test_codecopsd_facefusion_hyperswap_runs_after_render_and_upscale(self):
+        relayvsr = load_module("relayvsr_upscale_pipeline", "relayvsr_upscale_pipeline.py")
+        facefusion = load_module("facefusion_hyperswap_pipeline", "facefusion_hyperswap_pipeline.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comfy_dir = tmp_path / "ComfyUI"
+            out_dir = tmp_path / "job" / "out"
+            ref1 = tmp_path / "char.png"
+            ref2 = tmp_path / "outfit.png"
+            ref1.write_bytes(b"\x89PNG\r\n\x1a\n")
+            ref2.write_bytes(b"\x89PNG\r\n\x1a\n")
+            raw_mp4 = comfy_dir / "output" / "gpu-cloud-runner" / "job" / "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001.mp4"
+            raw_mp4.parent.mkdir(parents=True, exist_ok=True)
+            raw_mp4.write_bytes(b"raw")
+
+            def fake_ff_main(argv):
+                ff_out_dir = Path(argv[argv.index("--output-dir") + 1])
+                ff_out_dir.mkdir(parents=True, exist_ok=True)
+                out_name = "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001_hyperswap256.mp4"
+                (ff_out_dir / out_name).write_bytes(b"swapped")
+                report = {"method": "facefusion_hyperswap", "outputs": [out_name]}
+                (ff_out_dir / "run-report.json").write_text(json.dumps(report), encoding="utf-8")
+                return report
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui",
+                    str(comfy_dir),
+                    "--output-dir",
+                    str(out_dir),
+                    "--task",
+                    "ref2va",
+                    "--codecopsd-extra",
+                    "--images",
+                    str(ref1),
+                    str(ref2),
+                    "--width",
+                    "640",
+                    "--height",
+                    "1152",
+                    "--facefusion-hyperswap",
+                ],
+            ), patch.object(
+                INSTALLER,
+                "install_all",
+                return_value={"precision": "int8", "sageattention": True, "cuda_info": {"vram_gib": 24.0}},
+            ), patch.object(
+                PIPELINE, "reserve_port", return_value=8199
+            ), patch.object(
+                PIPELINE, "start_comfyui", return_value=("proc", None)
+            ), patch.object(
+                PIPELINE, "run_api_prompt"
+            ), patch.object(
+                PIPELINE, "stop_comfyui"
+            ) as mock_stop, patch.object(
+                PIPELINE, "find_outputs", return_value=[raw_mp4]
+            ), patch.object(
+                relayvsr, "release_comfyui_memory"
+            ) as mock_release_comfy, patch.object(
+                relayvsr, "release_local_cuda_cache"
+            ) as mock_release_cuda, patch.object(
+                facefusion, "main", side_effect=fake_ff_main
+            ) as mock_ff_main:
+                PIPELINE.main()
+
+            mock_release_comfy.assert_called_once_with(8199)
+            self.assertGreaterEqual(mock_stop.call_count, 1)
+            mock_release_cuda.assert_called_once()
+            ff_argv = mock_ff_main.call_args.args[0]
+            self.assertIn(str((out_dir / raw_mp4.name).resolve()), ff_argv)
+            src_idx = ff_argv.index("--source-paths")
+            self.assertEqual(ff_argv[src_idx + 1], str(ref1.resolve()))
+            self.assertNotIn(str(ref2.resolve()), ff_argv)
+
+            report = json.loads((out_dir / "run-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["facefusion_hyperswap"])
+            self.assertEqual(
+                report["outputs"],
+                [raw_mp4.name, "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001_hyperswap256.mp4"],
+            )
+            self.assertEqual(report["facefusion_report"]["method"], "facefusion_hyperswap")
+            self.assertTrue((out_dir / "facefusion-run-report.json").is_file())
+
+            # When auto-upscale is also enabled, FaceFusion must run on the upscaled video.
+            out_dir_up = tmp_path / "job_up" / "out"
+            raw_mp4_up = comfy_dir / "output" / "gpu-cloud-runner" / "job_up" / "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001.mp4"
+            raw_mp4_up.parent.mkdir(parents=True, exist_ok=True)
+            raw_mp4_up.write_bytes(b"raw")
+
+            def fake_relay_main(argv):
+                up_stage = Path(argv[argv.index("--output-dir") + 1])
+                up_stage.mkdir(parents=True, exist_ok=True)
+                up_name = "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001_relayvsr_x2.mp4"
+                (up_stage / up_name).write_bytes(b"upscaled")
+                return {"outputs": [up_name]}
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui",
+                    str(comfy_dir),
+                    "--output-dir",
+                    str(out_dir_up),
+                    "--task",
+                    "ref2va",
+                    "--codecopsd-extra",
+                    "--images",
+                    str(ref1),
+                    "--width",
+                    "640",
+                    "--height",
+                    "1152",
+                    "--upscale-preset",
+                    "relayvsr_x2_int8_convrot",
+                    "--facefusion-hyperswap",
+                ],
+            ), patch.object(
+                INSTALLER,
+                "install_all",
+                return_value={"precision": "int8", "sageattention": True, "cuda_info": {"vram_gib": 24.0}},
+            ), patch.object(
+                PIPELINE, "reserve_port", return_value=8199
+            ), patch.object(
+                PIPELINE, "start_comfyui", return_value=("proc", None)
+            ), patch.object(
+                PIPELINE, "run_api_prompt"
+            ), patch.object(
+                PIPELINE, "stop_comfyui"
+            ), patch.object(
+                PIPELINE, "find_outputs", return_value=[raw_mp4_up]
+            ), patch.object(
+                relayvsr, "release_comfyui_memory"
+            ), patch.object(
+                relayvsr, "release_local_cuda_cache"
+            ), patch.object(
+                relayvsr, "verify_available_vram"
+            ), patch.object(
+                relayvsr, "main", side_effect=fake_relay_main
+            ), patch.object(
+                facefusion, "main", side_effect=fake_ff_main
+            ) as mock_ff_up:
+                PIPELINE.main()
+
+            ff_up_argv = mock_ff_up.call_args.args[0]
+            self.assertIn(
+                str((out_dir_up / "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001_relayvsr_x2.mp4").resolve()),
+                ff_up_argv,
+            )
+            self.assertNotIn(str((out_dir_up / raw_mp4_up.name).resolve()), ff_up_argv)
+
 
 if __name__ == "__main__":
     unittest.main()

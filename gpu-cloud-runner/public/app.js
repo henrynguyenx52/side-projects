@@ -60,6 +60,7 @@ const codecopsdVideoSize = document.querySelector('#codecopsd-video-size');
 const codecopsdPruning = document.querySelector('#codecopsd-pruning');
 const codecopsdSolAttn = document.querySelector('#codecopsd-sol-attn');
 const codecopsdKeepAudio = document.querySelector('#codecopsd-keep-audio');
+const codecopsdFaceFusion = document.querySelector('#codecopsd-facefusion-hyperswap');
 const swapOptions = document.querySelector('#swap-options');
 const swapDuration = document.querySelector('#swap-duration');
 const swapStart = document.querySelector('#swap-start');
@@ -247,6 +248,7 @@ function syncMiniMaxCommand() {
   cmd = cmd.replace(/\s+--video-size\s+\S+/g, '');
   cmd = cmd.replace(/\s+--no-codecopsd/g, '');
   cmd = cmd.replace(/\s+--no-sol-attn/g, '');
+  cmd = cmd.replace(/\s+--facefusion-hyperswap/g, '');
   if (isCodecopsd) {
     const picSize = codecopsdPictureSize?.value || 'adjusted';
     const vidSize = codecopsdVideoSize?.value || 'adjusted';
@@ -261,6 +263,9 @@ function syncMiniMaxCommand() {
     }
     if (codecopsdSolAttn && !codecopsdSolAttn.checked) {
       cmd = cmd.replace('--output-dir', '--no-sol-attn --output-dir');
+    }
+    if (codecopsdFaceFusion?.checked) {
+      cmd = cmd.replace('--output-dir', '--facefusion-hyperswap --output-dir');
     }
   }
 
@@ -597,6 +602,7 @@ codecopsdVideoSize?.addEventListener('change', syncMiniMaxCommand);
 codecopsdPruning?.addEventListener('change', syncMiniMaxCommand);
 codecopsdSolAttn?.addEventListener('change', syncMiniMaxCommand);
 codecopsdKeepAudio?.addEventListener('change', syncMiniMaxCommand);
+codecopsdFaceFusion?.addEventListener('change', syncMiniMaxCommand);
 swapDuration?.addEventListener('change', syncSwapCommand);
 swapStart?.addEventListener('input', syncSwapCommand);
 swapResolution.addEventListener('change', () => syncMiniMaxResolution(swapResolution.value));
@@ -976,6 +982,9 @@ form.addEventListener('submit', async (event) => {
   if (isMiniMaxRef2va && images > 9) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 9 ảnh reference.');
   if (isMiniMaxRef2va && videos > 3) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 3 video reference (<Video 1>..3).');
   if (isMiniMaxRef2va && audios > 3) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 3 audio reference (<Audio 1>..3).');
+  if (minimaxH3CodecopsdPresets.includes(modelPreset.value) && codecopsdFaceFusion?.checked && images < 1) {
+    return showFormError('Chạy FaceFusion HyperSwap 256 sau CodecOPSD cần chọn ít nhất 1 ảnh nhân vật (<Picture 1>).');
+  }
   if (isMiniMaxRun && !images && !videos && !audios && !promptText) return showFormError('Cần nhập Prompt khi chạy MiniMax H3 không có ảnh/video/audio tham chiếu (T2VA).');
 
   runButton.disabled = true;
