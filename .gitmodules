@@ -1,0 +1,3 @@
+[submodule "explainer-video"]
+	path = explainer-video
+	url = https://github.com/doorlessai/explainer-video

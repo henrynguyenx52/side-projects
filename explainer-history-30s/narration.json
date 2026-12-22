@@ -1,0 +1,9 @@
+[
+  {"id":"street","text":"After World War One, Germany faced economic and political turmoil."},
+  {"id":"bakery","text":"In 1923, hyperinflation wiped out many Germans’ savings.","spoken":"In nineteen twenty-three, hyperinflation wiped out many Germans' savings."},
+  {"id":"factory","text":"Years later, the Great Depression brought mass unemployment."},
+  {"id":"chamber","text":"The Nazis exploited the crisis with antisemitic propaganda."},
+  {"id":"appointment","text":"In January 1933, President Hindenburg appointed Hitler chancellor.","spoken":"In January nineteen thirty-three, President Hindenburg appointed Hitler chancellor."},
+  {"id":"closure","text":"The Nazis then suspended civil liberties and built a dictatorship."},
+  {"id":"coda","text":"Economic crisis was one part of the story."}
+]

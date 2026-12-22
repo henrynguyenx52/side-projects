@@ -1,0 +1,50 @@
+{
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
+  "voice": "am_michael",
+  "speed": 1.17,
+  "sampleRate": 24000,
+  "cues": [
+    {
+      "id": "street",
+      "start": 0.416,
+      "end": 4.623916666666666,
+      "text": "After World War One, Germany faced economic and political turmoil."
+    },
+    {
+      "id": "bakery",
+      "start": 4.999875,
+      "end": 9.14925,
+      "text": "In 1923, hyperinflation wiped out many Germans’ savings."
+    },
+    {
+      "id": "factory",
+      "start": 9.535208333333333,
+      "end": 12.600541666666667,
+      "text": "Years later, the Great Depression brought mass unemployment."
+    },
+    {
+      "id": "chamber",
+      "start": 13.2565,
+      "end": 17.025875,
+      "text": "The Nazis exploited the crisis with antisemitic propaganda."
+    },
+    {
+      "id": "appointment",
+      "start": 17.35183333333333,
+      "end": 22.040541666666666,
+      "text": "In January 1933, President Hindenburg appointed Hitler chancellor."
+    },
+    {
+      "id": "closure",
+      "start": 22.3865,
+      "end": 26.173041666666666,
+      "text": "The Nazis then suspended civil liberties and built a dictatorship."
+    },
+    {
+      "id": "coda",
+      "start": 26.599,
+      "end": 29.243291666666668,
+      "text": "Economic crisis was one part of the story."
+    }
+  ]
+}
