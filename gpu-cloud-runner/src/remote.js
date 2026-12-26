@@ -10,6 +10,20 @@ export function safeName(filename) {
   return cleaned.slice(0, 140) || 'file';
 }
 
+// Both the JSON API and the multipart form use one-based picture numbers.
+export function selectBackgroundImages(value, images) {
+  if (value == null || value === false || value === 'false') return [];
+  if (value === true || value === 'true') {
+    if (!images.length) throw new Error('Cần chọn ảnh trước khi tách nền.');
+    return images;
+  }
+  const numbers = typeof value === 'string' ? JSON.parse(value) : value;
+  if (!Array.isArray(numbers) || numbers.some(n => !Number.isInteger(n) || n < 1 || n > images.length)) {
+    throw new Error('removeBackground cần là true, false hoặc danh sách số thứ tự ảnh bắt đầu từ 1.');
+  }
+  return images.filter((_, index) => numbers.includes(index + 1));
+}
+
 export function expandCommand(template, context) {
   const replacements = {
     input_dir: shellQuote(context.inputDir),

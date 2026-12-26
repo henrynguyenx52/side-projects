@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).with_name("scail2_pipeline.py")
 SPEC = importlib.util.spec_from_file_location("scail2_pipeline", SCRIPT)
 PIPELINE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PIPELINE)
-WORKFLOW = SCRIPT.parents[2] / "22_v4.6_full_15s_fast_low_memory.json"
+WORKFLOW = SCRIPT.parents[2] / "workflows" / "22_v4.6_full_15s_fast_low_memory.json"
 
 
 class Scail2PipelineTest(unittest.TestCase):

@@ -68,7 +68,7 @@ label.reference-drop-label { cursor: pointer; }
 .reference-clear-btn { min-height: 34px; padding: 0 11px; border: 1px solid #d5b4a7; background: rgba(255,107,53,.09); color: #b84218; font-size: .72rem; font-weight: 700; cursor: pointer; }
 .reference-clear-btn:hover { border-color: var(--orange); background: rgba(255,107,53,.18); }
 .reference-preview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 148px), 1fr)); gap: 12px; }
-.reference-card { background: #fff; border: 1px solid #d2d4c8; border-radius: 3px; overflow: hidden; display: grid; }
+.reference-card { background: #fff; border: 1px solid #d2d4c8; border-radius: 3px; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr); }
 .reference-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; background: #f3f5ea; border-bottom: 1px solid #e1e3d8; }
 .reference-order-badge { font: 700 .68rem ui-monospace, "SFMono-Regular", Consolas, monospace; background: var(--acid); color: var(--ink); padding: 2px 7px; border-radius: 2px; border: 1px solid rgba(23,25,19,.2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reference-remove-btn { border: 1px solid #d5b4a7; background: rgba(255,107,53,.1); color: #b84218; font: 700 .66rem ui-monospace, "SFMono-Regular", Consolas, monospace; padding: 2px 7px; cursor: pointer; border-radius: 2px; flex-shrink: 0; }
@@ -76,7 +76,26 @@ label.reference-drop-label { cursor: pointer; }
 .image-thumb-wrap { background: #e8eae0; height: 156px; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 4px; }
 .image-thumb-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .reference-card-foot { min-width: 0; padding: 7px 8px; display: grid; gap: 6px; }
-.image-thumb-wrap + .reference-card-foot { border-top: 1px solid #eceee3; }
+.remove-background-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid #eceee3;
+  font-size: .71rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.remove-background-option:has(:checked) { background: #f1fad5; }
+.dropzone .remove-background-option input {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--acid-dark);
+}
+.remove-background-option input:focus-visible { outline: 2px solid var(--acid-dark); outline-offset: 2px; }
 .reference-card-name { font: .66rem ui-monospace, "SFMono-Regular", Consolas, monospace; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reference-card-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font: .64rem ui-monospace, "SFMono-Regular", Consolas, monospace; color: var(--muted); }
 .reference-move-group { display: flex; gap: 4px; }

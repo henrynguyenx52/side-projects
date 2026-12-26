@@ -22,6 +22,10 @@ Trên macOS cũng có thể double-click `start.command` sau lần `npm install`
 3. Nhập thư mục job trên remote và command chạy model.
 4. Bấm **Run on cloud GPU**. App dùng native `scp` để upload, native `ssh` để stream log, rồi native `scp -r` tải toàn bộ `{output_dir}` vào `outputs/<dd-mm-yyyy>/<job-id>`. Thư mục ngày lấy theo thời điểm tạo job, ví dụ `outputs/10-12-2026/10-12-2026-00-39/`.
 
+**Remove background** nằm dưới từng ảnh. Chọn ảnh nhân vật cần tách nền và để trống ảnh bối cảnh. Khi chạy job, máy local dùng [uv](https://docs.astral.sh/uv/) để chạy rembg trên CPU, tải thư viện và model ISNet (~179 MB) ở lần đầu. Ảnh đã có vùng trong suốt dùng sẵn kênh alpha. Runner ghép chủ thể lên nền xám nhạt (#EBEBEB) và gửi PNG theo đúng thứ tự ảnh. Nếu tách nền lỗi, job dừng trước khi upload.
+
+API `POST /api/v1/video/generations` nhận `"removeBackground": [1, 2]` để chọn ảnh theo số thứ tự từ 1, hoặc `true` để áp dụng cho tất cả ảnh. Mặc định tắt.
+
 Có thể bật **Xoá watermark AIGC sau khi chạy** để thêm bước hậu xử lý cho các MP4 trong output bằng worker Wan 2.1 tối ưu (`10` steps, `strength 0.45`, `BF16 + TF32`, tải song song 8 luồng + bỏ qua UMT5-XXL khi đã cache prompt). Worker dùng `ffprobe` để đọc kích thước/FPS gốc, giới hạn tối đa `30 fps`, chạy Wan ở tối đa `720p` (`81` frame/chunk) kèm log tiến độ từng step rồi dùng FFmpeg (NVENC/x264) dịch lưới pixel, thêm nhiễu cảm biến nhẹ, làm sạch track audio (`adelay + bandpass + resample AAC`), upscale Lanczos về lại độ phân giải gốc và xoá sạch metadata; file gốc vẫn được giữ lại.
 
 Để xử lý video có sẵn bằng 2D VAE, chọn preset **Chỉ xoá watermark AIGC · SynthID**. Chọn từ 1 đến 10 video MP4, MOV hoặc M4V rồi bấm **Run on cloud GPU**. Preset chạy `remove-ai-watermarks==0.75.0` profile `synthid` (`--long-side 1920`) trên CUDA kết hợp làm sạch audio/lưới pixel và tải các bản đã xử lý về Local outputs.

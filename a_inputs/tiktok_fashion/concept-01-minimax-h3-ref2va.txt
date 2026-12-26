@@ -1,0 +1,20 @@
+subject_definitions:
+<Subject 1> is the adult woman with the facial features from <Picture 2> and the wavy brown hair and gold hoop earrings from <Picture 1>.
+<Subject 2> is the fitted cream mini dress in <Picture 1>, with fine vertical ribbing, a softly squared neckline, and long sleeves.
+
+summary:
+[reference generation] A calm two-shot vertical mirror selfie in a cream bedroom shows the neckline, ribbed texture, and fitted silhouette of <Subject 2> on <Subject 1>.
+
+retention_analysis:
+<Subject 1> (throughout the sequence): fully_preserved - facial identity, hairstyle, and gold hoops whenever visible.
+<Subject 2> (throughout the sequence): fully_preserved - cream color, ribbing, neckline, sleeves, fitted waist, and hem length.
+
+detailed_description:
+Natural vertical smartphone footage. A tall rectangular mirror with a slim light-oak frame sits upright against a cream bedroom wall. <Subject 1> stands about 80 cm in front of it. A low bed with a plain cream duvet is behind her, and a window with a sheer curtain to her left casts soft light across the front of <Subject 2>. Both shots use the rear camera of the phone in her right hand, aimed at the same mirror. Keep the same steady head-to-knees framing and camera height in both shots, with one narrow mirror edge visible and one reflection of the woman. The image stays text-free.
+
+[Shot 1] In the reflection, <Subject 1> stands nearly square to the mirror, with her left foot half a step ahead of her right. Frame her from the top of her head to just below the knees, showing the complete dress from neckline to hem. She holds the phone vertically just outside her right cheek at cheek height, slightly forward of her shoulder. The reflected back of the phone is visible beside her face. Her right elbow stays bent close to her side, her left arm hangs beside her thigh, and her face and neckline remain clear. She glances at the screen and begins to settle her weight onto her right leg, keeping both feet planted.
+
+[Shot 2] At 00:05.000, the camera cuts as her weight settles onto her right leg. The new view is a shallow three-quarter reflection, still framed from head to just below the knees. She holds the phone slightly farther out to her right at the same cheek height. With both feet planted, she slowly angles her shoulders and hips about 20 degrees toward the window. The side light catches the vertical ribs at her waist, and the entire hem stays in view. She holds the final pose for the last second with a small closed-mouth smile.
+
+overall_soundscape: N/A
+non_diegetic_music: N/A

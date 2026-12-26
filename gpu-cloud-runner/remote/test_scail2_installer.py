@@ -438,7 +438,7 @@ class Scail2InstallerTest(unittest.TestCase):
 
     def test_v51_and_v52_20s_workflow_models_match_manifest(self):
         for filename in ("SCAIL2_V51_QUALITY_20S.json", "SCAIL2_V52_4090_20S.json", "SCAIL2_V53_4090_20S.json"):
-            workflow = SCRIPT.parents[2] / filename
+            workflow = SCRIPT.parents[2] / "workflows" / filename
             models = INSTALLER.workflow_models(workflow)
             self.assertEqual(set(models), set(INSTALLER.MODEL_SPECS.keys()))
 

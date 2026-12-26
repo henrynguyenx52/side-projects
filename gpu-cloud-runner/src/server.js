@@ -25,6 +25,7 @@ import {
   pickPrimaryVideoOutput,
   planVideoOutputRenames,
   safeName,
+  selectBackgroundImages,
   shellQuote,
   validateRemoteBase,
 } from './remote.js';
@@ -43,11 +44,11 @@ const aigcProfiles = new Map([
 const scail2InstallerPath = path.join(rootDir, 'remote', 'scail2_installer.py');
 const scail2PipelinePath = path.join(rootDir, 'remote', 'scail2_pipeline.py');
 const scail2WorkflowFilename = '22_v4.6_full_15s_fast_low_memory.json';
-const scail2WorkflowPath = path.resolve(rootDir, '..', scail2WorkflowFilename);
+const scail2WorkflowPath = resolveScail2Workflow(scail2WorkflowFilename);
 const scail2ExtendedWorkflowFilename = 'SCAIL2_V52_4090_20S.json';
 const scail2V53WorkflowFilename = 'SCAIL2_V53_4090_20S.json';
 const scail2FullWorkflowFilename = '22_v4.6_full_15s_fast.json';
-const scail2FullWorkflowPath = path.resolve(rootDir, '..', scail2FullWorkflowFilename);
+const scail2FullWorkflowPath = resolveScail2Workflow(scail2FullWorkflowFilename);
 const scail2FullPipelinePath = path.join(rootDir, 'remote', 'scail2_full_pipeline.py');
 const scail2RunPresets = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'];
 const scail2InstallPresets = ['scail2_install', 'scail2_full_install'];
@@ -103,6 +104,11 @@ app.use('/api/v1', express.json({ limit: '64mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(rootDir, 'public')));
 
+function resolveScail2Workflow(filename) {
+  const legacyPath = path.resolve(rootDir, '..', filename);
+  return fs.existsSync(legacyPath) ? legacyPath : path.resolve(rootDir, '..', 'workflows', filename);
+}
+
 async function loadRunnerConfig() {
   try {
     const raw = await fsp.readFile(runnerConfigPath, 'utf8');
@@ -128,6 +134,7 @@ async function saveRunnerConfig(patch) {
 
 const STATUS_PROGRESS = {
   queued: [2, 'Đang xếp hàng'],
+  removing_background: [4, 'Đang tách nền ảnh trên máy local'],
   connecting: [6, 'Đang kết nối SSH'],
   preparing: [12, 'Kiểm tra môi trường GPU'],
   uploading: [18, 'Đang upload video lên GPU'],
@@ -527,7 +534,7 @@ function localJobOutputDir(id) {
   return path.join(outputRoot, id.slice(0, 'dd-mm-yyyy'.length), id);
 }
 
-function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set() }) {
+function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set(), removeBackground }) {
   if (cloudCancellations.has(cloudKey(ssh))) {
     throw new Error('GPU cloud đang hủy job. Hãy chờ quá trình hủy hoàn tất.');
   }
@@ -551,6 +558,7 @@ function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false
     prompt: prompt || '',
     prop: prop || '',
     files,
+    backgroundImages: selectBackgroundImages(removeBackground, files.filter(file => imageTempNames.has(file.filename))),
     imageTempNames,
     audioTempNames,
     activeChild: null,
@@ -604,7 +612,7 @@ async function materializeApiImage(input, fallbackName) {
 
 app.get('/api/config', async (_req, res) => {
   const config = await loadRunnerConfig();
-  res.json({ ...config, configured: Boolean(config.sshCommand) });
+  res.json({ ...config, configured: Boolean(config.sshCommand), supportsRemoveBackground: true });
 });
 
 app.post('/api/config', async (req, res) => {
@@ -803,6 +811,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       commandTemplate,
       prompt,
       files: uploaded,
+      removeBackground: req.body.removeBackground,
       imageTempNames,
       audioTempNames,
     });
@@ -941,6 +950,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       prompt: req.body.prompt || '',
       prop: req.body.prop || '',
       files: uploaded,
+      removeBackground: req.body.removeBackground,
       imageTempNames: new Set((req.files?.images || []).map((file) => file.filename)),
       audioTempNames: new Set((req.files?.audios || []).map((file) => file.filename)),
     });
@@ -950,6 +960,39 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     res.status(400).json({ error: error.message });
   }
 });
+
+async function removeImageBackgrounds(job) {
+  setStatus(job, 'removing_background');
+  const script = path.join(rootDir, 'scripts', 'remove_background.py');
+  const args = ['run', '--script', script];
+  for (const file of job.backgroundImages) {
+    log(job, `Remove background · ${file.originalname}`);
+    file.processedPath = `${file.path}.nobg.png`;
+    args.push(file.path, file.processedPath);
+  }
+  let lastError = '';
+  const stderr = createLineReader(line => {
+    lastError = line;
+    log(job, line, 'stderr');
+  });
+  let result;
+  try {
+    result = await runProcess('uv', args, chunk => log(job, chunk.trim()), chunk => stderr.push(chunk), job);
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('Cần cài uv trên máy chạy GPU Cloud Runner để tách nền.');
+    throw error;
+  }
+  stderr.flush();
+  if (job.cancelled) return;
+  if (result.code !== 0) throw new Error(`Không thể tách nền ảnh. ${lastError || result.signal || result.code}`);
+  for (const file of job.backgroundImages) {
+    const { size } = await fsp.stat(file.processedPath);
+    if (!size) throw new Error(`Ảnh sau khi tách nền trống: ${file.originalname}`);
+    file.size = size;
+    file.originalname = `${safeName(path.parse(file.originalname).name).slice(0, 125)}-nobg.png`;
+  }
+  log(job, `Đã tách nền ${job.backgroundImages.length} ảnh · PNG nền xám nhạt`);
+}
 
 async function runJob(job) {
   retainMacAwake();
@@ -963,13 +1006,17 @@ async function runJob(job) {
   const isMiniMaxH3 = [...minimaxH3InstallPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRestorePresets, ...h3FaceRefinePlusPresets].includes(job.preset);
   const uploadToJob = (localPath, remotePath) => uploadFile(job.ssh, localPath, remotePath, job);
   try {
+    if (job.backgroundImages.length) {
+      await removeImageBackgrounds(job);
+      if (job.cancelled) return;
+    }
     const scail2Full = ['scail2_full', 'scail2_full_install'].includes(job.preset);
     const lowWorkflowFilename = job.preset === 'scail2_run_v53'
       ? scail2V53WorkflowFilename
       : job.preset === 'scail2_run_20s'
         ? scail2ExtendedWorkflowFilename
         : scail2WorkflowFilename;
-    const lowWorkflowPath = path.resolve(rootDir, '..', lowWorkflowFilename);
+    const lowWorkflowPath = resolveScail2Workflow(lowWorkflowFilename);
     setStatus(job, 'connecting');
     log(job, `Native OpenSSH direct ${job.ssh.username}@${job.ssh.host}:${job.ssh.port} · WARP dùng system route`);
     if (job.skipSetup) {
@@ -1130,7 +1177,7 @@ async function runJob(job) {
       usedNames.add(name);
       const remotePath = `${inputDir}/${name}`;
       log(job, `Native SCP upload ${file.originalname} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
-      await uploadToJob(file.path, remotePath);
+      await uploadToJob(file.processedPath ?? file.path, remotePath);
       if (job.imageTempNames.has(file.filename)) images.push(remotePath);
       else if (job.audioTempNames?.has(file.filename)) audios.push(remotePath);
       else videos.push(remotePath);
@@ -1197,6 +1244,10 @@ async function runJob(job) {
   } catch (error) {
     if (job.cancelled) return;
     log(job, error.message, 'stderr');
+    if (job.status === 'removing_background') {
+      setStatus(job, 'failed', { error: error.message });
+      return;
+    }
     if ((isRtxVsr || isFaceFusion || [...scail2RunPresets, ...minimaxH3RunPresets, ...minimaxH3SwapPresets, ...seedvr2Presets, ...flashvsrPresets, ...relayvsrPresets, ...h3FaceRestorePresets, ...h3FaceRefinePlusPresets].includes(job.preset)) && job.ssh) {
       try {
         const transfer = await downloadDirectory(job.ssh, `${job.remoteJobDir}/output`, localDir, job);
@@ -1210,8 +1261,10 @@ async function runJob(job) {
     setStatus(job, 'failed', { error: error.message });
   } finally {
     releaseMacAwake();
-    await Promise.all(job.files.map((file) => fsp.rm(file.path, { force: true })));
+    const temporaryPaths = job.files.flatMap(file => [file.path, file.processedPath].filter(Boolean));
+    await Promise.all(temporaryPaths.map(filePath => fsp.rm(filePath, { force: true })));
     job.files = [];
+    job.backgroundImages = [];
     job.imageTempNames = new Set();
   }
 }

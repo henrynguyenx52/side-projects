@@ -22,6 +22,7 @@ import {
   pickPrimaryVideoOutput,
   planVideoOutputRenames,
   safeName,
+  selectBackgroundImages,
   shellQuote,
   validateRemoteBase,
 } from '../src/remote.js';
@@ -32,6 +33,18 @@ test('shellQuote protects apostrophes', () => {
 
 test('safeName strips path traversal and unsafe characters', () => {
   assert.equal(safeName('../../ảnh mẫu 01.png'), 'ảnh_mẫu_01.png');
+});
+
+test('background removal uses picture order even when filenames repeat', () => {
+  const images = [{ name: 'a.jpg' }, { name: 'a.jpg' }, { name: 'scene.png' }];
+  assert.deepEqual(selectBackgroundImages(undefined, images), []);
+  assert.deepEqual(selectBackgroundImages('false', images), []);
+  assert.deepEqual(selectBackgroundImages(true, images), images);
+  assert.equal(selectBackgroundImages('[2]', images)[0], images[1]);
+  assert.deepEqual(selectBackgroundImages([3, 1], images), [images[0], images[2]]);
+  for (const invalid of [[0], [4], [1.5], ['2'], 'bad']) {
+    assert.throws(() => selectBackgroundImages(invalid, images));
+  }
 });
 
 test('expandCommand expands supported placeholders only', () => {

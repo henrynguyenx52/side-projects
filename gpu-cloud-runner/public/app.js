@@ -33,6 +33,7 @@ const referencePickers = [
   { input: audioInput, zone: audioZone, files: selectedAudios, extensions: /\.(wav|wave|mp3|m4a|aac|flac|ogg|oga|opus|aif[fc]?|wma|webm|amr)$/i },
 ];
 const imagePreviewUrls = new WeakMap();
+const imagesToCutOut = new WeakSet();
 const commandField = document.querySelector('#model-command-field');
 const commandTokens = form.querySelector('.tokens');
 const minimaxOptions = document.querySelector('#minimax-options');
@@ -168,6 +169,7 @@ presetCommands.scail2_run_v53 = presetCommands.scail2_run;
 presetCommands.scail2_full_install = presetCommands.scail2_install + ' --install-only';
 
 const statusMeta = {
+  removing_background: ['Đang tách nền ảnh', 4],
   queued: ['Đang xếp hàng', 5], connecting: ['Đang kết nối', 12], preparing: ['Kiểm tra GPU', 20], uploading: ['Đang upload', 30],
   running: ['Model đang chạy', 55], cleaning: ['Đang xoá watermark AIGC', 65], downloading: ['Đang tải kết quả', 85], cancelling: ['Đang hủy job', 0], completed: ['Hoàn tất', 100], failed: ['Thất bại', 100],
 };
@@ -814,6 +816,20 @@ function renderReferencePreviews(picker) {
       img.alt = file.name;
       thumbWrap.appendChild(img);
       card.append(thumbWrap);
+
+      const option = document.createElement('label');
+      option.className = 'remove-background-option';
+      option.title = 'Tách nền trên máy này và ghép nền xám nhạt trước khi upload';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = imagesToCutOut.has(file);
+      checkbox.setAttribute('aria-label', `Remove background · ảnh ${index + 1} · ${file.name}`);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) imagesToCutOut.add(file);
+        else imagesToCutOut.delete(file);
+      });
+      option.append(checkbox, 'Remove background');
+      card.append(option);
     }
 
     const foot = document.createElement('div');
@@ -872,7 +888,7 @@ for (const picker of referencePickers) {
   zone.querySelector('.reference-add-btn').addEventListener('click', () => input.click());
   if (type === 'image') {
     zone.addEventListener('click', (event) => {
-      if (!input.disabled && !event.target.closest('button, input')) zone.focus({ preventScroll: true });
+      if (!input.disabled && !event.target.closest('button, input, label')) zone.focus({ preventScroll: true });
     });
     zone.addEventListener('paste', (event) => {
       const clipboard = event.clipboardData;
@@ -996,6 +1012,17 @@ form.addEventListener('submit', async (event) => {
       data.delete(input.name);
       if (input.disabled || (input === videoInput && modelPreset.value === 'scail2_full_install')) continue;
       for (const file of files) data.append(input.name, file);
+    }
+    if (!imageInput.disabled) {
+      const selected = selectedImages.flatMap((file, index) => imagesToCutOut.has(file) ? [index + 1] : []);
+      if (selected.length) {
+        // A server started before this UI update would silently upload the originals.
+        const config = await fetch('/api/config', { cache: 'no-store' });
+        if (!config.ok || !(await config.json()).supportsRemoveBackground) {
+          throw new Error('Hãy khởi động lại GPU Cloud Runner sau khi job hiện tại kết thúc để dùng Remove background.');
+        }
+        data.set('removeBackground', JSON.stringify(selected));
+      }
     }
     const response = await fetch('/api/jobs', { method: 'POST', body: data });
     const payload = await response.json();

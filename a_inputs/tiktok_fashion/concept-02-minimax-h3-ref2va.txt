@@ -1,0 +1,20 @@
+subject_definitions:
+<Subject 1> is the adult woman with the facial features from <Picture 2> and the long wavy brown hair and gold hoop earrings from <Picture 1>.
+<Subject 2> is the fitted cream mini dress in <Picture 1>, with fine vertical ribs, a softly squared neckline, long sleeves, and a short hem.
+
+summary:
+[reference generation] A calm two-shot elevator mirror selfie shows <Subject 1> tucking her hair behind one ear and turning slightly to show the neckline and fitted waist of <Subject 2>.
+
+retention_analysis:
+<Subject 1> (both shots): fully_preserved - facial identity, brown waves, and gold hoops.
+<Subject 2> (both shots): fully_preserved - cream color, ribbing, neckline, long sleeves, fitted waist, and hem length.
+
+detailed_description:
+Natural vertical smartphone footage inside an elevator. A tall rectangular mirror is fixed to the back wall, with a slim brushed-steel border. <Subject 1> stands about 70 cm in front of the mirror, facing it. The closed elevator doors behind her appear in the reflection. A soft neutral ceiling light keeps the cream dress evenly lit. Both shots use the rear camera of the same upright phone in her right hand, aimed at the mirror. The frame shows one clear reflection of her and stays text-free.
+
+[Shot 1] A straight-on mirror view frames her from the top of her head to just below her knees, with the entire dress visible. She holds the phone at cheek height, a hand's width outside her right cheek, so the reflected back of the phone is visible beside her face. Her feet stay planted, with the left foot slightly ahead. Looking at the screen, she lifts her left hand, tucks a loose wave behind her left ear to reveal the gold hoop, then lowers her hand to her thigh, leaving the neckline clear.
+
+[Shot 2] At 00:05.000, the camera cuts as her left hand settles beside her thigh. In the same mirror, the view shifts to a shallow three-quarter angle at the same cheek height, with the same head-to-knees framing. She holds the phone slightly farther to her right. Keeping her feet planted, she slowly turns her shoulders and hips about 15 degrees to the left. The neckline stays visible and the side angle shows the fitted waist and full hem. She looks at the phone screen and holds the pose for the final second with a small closed-mouth smile.
+
+overall_soundscape: N/A
+non_diegetic_music: N/A
