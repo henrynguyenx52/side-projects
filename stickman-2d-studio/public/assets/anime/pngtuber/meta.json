@@ -1,0 +1,64 @@
+{
+  "stools": {
+    "left": {
+      "x": 317,
+      "topY": 1289,
+      "seatY": 1319
+    },
+    "right": {
+      "x": 768,
+      "topY": 1286,
+      "seatY": 1316
+    }
+  },
+  "canvas": [
+    460,
+    460
+  ],
+  "characters": {
+    "sam": {
+      "neutral": {
+        "file": "assets/anime/pngtuber/sam_neutral.png",
+        "mouthX": 230,
+        "mouthY": 270
+      },
+      "squint": {
+        "file": "assets/anime/pngtuber/sam_squint.png",
+        "mouthX": 220,
+        "mouthY": 271
+      },
+      "shocked": {
+        "file": "assets/anime/pngtuber/sam_shocked.png",
+        "mouthX": 230,
+        "mouthY": 275
+      },
+      "annoyed": {
+        "file": "assets/anime/pngtuber/sam_annoyed.png",
+        "mouthX": 230,
+        "mouthY": 274
+      }
+    },
+    "leo": {
+      "smug": {
+        "file": "assets/anime/pngtuber/leo_smug.png",
+        "mouthX": 230,
+        "mouthY": 270
+      },
+      "neutral": {
+        "file": "assets/anime/pngtuber/leo_neutral.png",
+        "mouthX": 205,
+        "mouthY": 274
+      },
+      "angry": {
+        "file": "assets/anime/pngtuber/leo_angry.png",
+        "mouthX": 230,
+        "mouthY": 276
+      },
+      "wink": {
+        "file": "assets/anime/pngtuber/leo_wink.png",
+        "mouthX": 230,
+        "mouthY": 272
+      }
+    }
+  }
+}

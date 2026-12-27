@@ -1,0 +1,29 @@
+{
+  "metadata": {
+    "soundFile": "/Users/hungnguyen/Documents/side-projects/stickman-2d-studio/public/audio/t4.wav",
+    "duration": 2.98
+  },
+  "mouthCues": [
+    { "start": 0.00, "end": 0.04, "value": "X" },
+    { "start": 0.04, "end": 0.10, "value": "F" },
+    { "start": 0.10, "end": 0.15, "value": "C" },
+    { "start": 0.15, "end": 0.32, "value": "B" },
+    { "start": 0.32, "end": 0.40, "value": "F" },
+    { "start": 0.40, "end": 0.47, "value": "A" },
+    { "start": 0.47, "end": 0.64, "value": "C" },
+    { "start": 0.64, "end": 0.99, "value": "B" },
+    { "start": 0.99, "end": 1.07, "value": "A" },
+    { "start": 1.07, "end": 1.27, "value": "C" },
+    { "start": 1.27, "end": 1.41, "value": "B" },
+    { "start": 1.41, "end": 1.49, "value": "A" },
+    { "start": 1.49, "end": 1.90, "value": "B" },
+    { "start": 1.90, "end": 2.04, "value": "C" },
+    { "start": 2.04, "end": 2.11, "value": "B" },
+    { "start": 2.11, "end": 2.19, "value": "A" },
+    { "start": 2.19, "end": 2.40, "value": "C" },
+    { "start": 2.40, "end": 2.47, "value": "B" },
+    { "start": 2.47, "end": 2.55, "value": "A" },
+    { "start": 2.55, "end": 2.93, "value": "B" },
+    { "start": 2.93, "end": 2.98, "value": "X" }
+  ]
+}

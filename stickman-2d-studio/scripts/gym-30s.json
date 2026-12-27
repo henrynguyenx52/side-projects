@@ -1,0 +1,110 @@
+{
+  "title": "My gym membership works",
+  "durationSec": 30,
+  "fps": 30,
+  "width": 1080,
+  "height": 1920,
+  "speed": 1.13,
+  "leadInSec": 0.25,
+  "turnGapSec": 0.24,
+  "tailSec": 0.45,
+  "bgFile": "assets/bar-bg.png",
+  "bgmFile": "audio/bgm-pad.wav",
+  "bgmVolume": 0.14,
+  "speakers": {
+    "left": {
+      "id": "left",
+      "name": "Sam",
+      "voice": "am_adam",
+      "glasses": false
+    },
+    "right": {
+      "id": "right",
+      "name": "Leo",
+      "voice": "am_michael",
+      "glasses": true
+    }
+  },
+  "turns": [
+    {
+      "id": "t1",
+      "speaker": "right",
+      "text": "Three months into my gym membership, and I feel like a brand new man.",
+      "camera": "wide",
+      "speakerPose": "point",
+      "speakerEmotion": "smug",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "neutral"
+    },
+    {
+      "id": "t2",
+      "speaker": "left",
+      "text": "Really? You look the same. How often do you actually go?",
+      "camera": "left",
+      "speakerPose": "shrug",
+      "speakerEmotion": "squint",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug"
+    },
+    {
+      "id": "t3",
+      "speaker": "right",
+      "text": "I don't go inside. I just drive past it and feel guilty.",
+      "camera": "right",
+      "speakerPose": "explain",
+      "speakerEmotion": "neutral",
+      "listenerPose": "crossed",
+      "listenerEmotion": "squint"
+    },
+    {
+      "id": "t4",
+      "speaker": "left",
+      "text": "Wait. You pay sixty bucks a month to drive past a building?",
+      "camera": "left",
+      "speakerPose": "chin_think",
+      "speakerEmotion": "shocked",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug"
+    },
+    {
+      "id": "t5",
+      "speaker": "right",
+      "text": "Hey, guilt burns calories! Plus, I bought two hundred bucks of gym gear.",
+      "camera": "right",
+      "speakerPose": "point",
+      "speakerEmotion": "angry",
+      "listenerPose": "crossed",
+      "listenerEmotion": "annoyed"
+    },
+    {
+      "id": "t6",
+      "speaker": "left",
+      "text": "Let me guess, you wear it exclusively on the couch.",
+      "camera": "left",
+      "speakerPose": "crossed",
+      "speakerEmotion": "annoyed",
+      "listenerPose": "shrug",
+      "listenerEmotion": "neutral"
+    },
+    {
+      "id": "t7",
+      "speaker": "right",
+      "text": "Wrong. I also wear the running shoes to sprint for my DoorDash.",
+      "camera": "right",
+      "speakerPose": "explain",
+      "speakerEmotion": "smug",
+      "listenerPose": "crossed",
+      "listenerEmotion": "squint"
+    },
+    {
+      "id": "t8",
+      "speaker": "left",
+      "text": "Bro, cancel the gym. Just tip the pizza guy directly.",
+      "camera": "wide",
+      "speakerPose": "shrug",
+      "speakerEmotion": "annoyed",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug"
+    }
+  ]
+}

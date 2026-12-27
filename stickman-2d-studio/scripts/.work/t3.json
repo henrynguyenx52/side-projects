@@ -1,0 +1,25 @@
+{
+  "metadata": {
+    "soundFile": "/Users/hungnguyen/Documents/side-projects/stickman-2d-studio/public/audio/t3.wav",
+    "duration": 3.40
+  },
+  "mouthCues": [
+    { "start": 0.00, "end": 0.03, "value": "X" },
+    { "start": 0.03, "end": 0.09, "value": "B" },
+    { "start": 0.09, "end": 0.36, "value": "E" },
+    { "start": 0.36, "end": 0.43, "value": "F" },
+    { "start": 0.43, "end": 0.71, "value": "B" },
+    { "start": 0.71, "end": 0.78, "value": "D" },
+    { "start": 0.78, "end": 1.28, "value": "B" },
+    { "start": 1.28, "end": 1.35, "value": "C" },
+    { "start": 1.35, "end": 1.84, "value": "B" },
+    { "start": 1.84, "end": 1.91, "value": "C" },
+    { "start": 1.91, "end": 1.98, "value": "B" },
+    { "start": 1.98, "end": 2.06, "value": "A" },
+    { "start": 2.06, "end": 2.31, "value": "C" },
+    { "start": 2.31, "end": 2.66, "value": "B" },
+    { "start": 2.66, "end": 2.73, "value": "G" },
+    { "start": 2.73, "end": 3.36, "value": "B" },
+    { "start": 3.36, "end": 3.40, "value": "X" }
+  ]
+}

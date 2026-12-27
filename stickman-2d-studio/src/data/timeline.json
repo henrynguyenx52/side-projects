@@ -1,0 +1,1686 @@
+{
+  "title": "My gym membership works",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "durationSec": 30,
+  "durationInFrames": 900,
+  "speed": 1.13,
+  "bgFile": "assets/bar-bg.png",
+  "bgmFile": "audio/bgm-pad.wav",
+  "bgmVolume": 0.14,
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX (q8, CPU)",
+  "rhubarbVersion": "Rhubarb Lip Sync version 1.14.0",
+  "speakers": {
+    "left": {
+      "id": "left",
+      "name": "Sam",
+      "voice": "am_adam",
+      "glasses": false
+    },
+    "right": {
+      "id": "right",
+      "name": "Leo",
+      "voice": "am_michael",
+      "glasses": true
+    }
+  },
+  "turns": [
+    {
+      "id": "t1",
+      "speaker": "right",
+      "text": "Three months into my gym membership, and I feel like a brand new man.",
+      "camera": "wide",
+      "speakerPose": "point",
+      "speakerEmotion": "smug",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "neutral",
+      "voice": "am_michael",
+      "audioFile": "audio/t1.wav",
+      "audioDuration": 3.9335,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.03,
+          "value": "X"
+        },
+        {
+          "start": 0.03,
+          "end": 0.23,
+          "value": "B"
+        },
+        {
+          "start": 0.23,
+          "end": 0.34,
+          "value": "A"
+        },
+        {
+          "start": 0.34,
+          "end": 0.39,
+          "value": "C"
+        },
+        {
+          "start": 0.39,
+          "end": 0.64,
+          "value": "B"
+        },
+        {
+          "start": 0.64,
+          "end": 0.78,
+          "value": "F"
+        },
+        {
+          "start": 0.78,
+          "end": 0.87,
+          "value": "A"
+        },
+        {
+          "start": 0.87,
+          "end": 0.93,
+          "value": "C"
+        },
+        {
+          "start": 0.93,
+          "end": 1.26,
+          "value": "B"
+        },
+        {
+          "start": 1.26,
+          "end": 1.36,
+          "value": "A"
+        },
+        {
+          "start": 1.36,
+          "end": 1.44,
+          "value": "C"
+        },
+        {
+          "start": 1.44,
+          "end": 1.53,
+          "value": "A"
+        },
+        {
+          "start": 1.53,
+          "end": 1.76,
+          "value": "B"
+        },
+        {
+          "start": 1.76,
+          "end": 1.96,
+          "value": "A"
+        },
+        {
+          "start": 1.96,
+          "end": 2.17,
+          "value": "B"
+        },
+        {
+          "start": 2.17,
+          "end": 2.24,
+          "value": "C"
+        },
+        {
+          "start": 2.24,
+          "end": 2.31,
+          "value": "B"
+        },
+        {
+          "start": 2.31,
+          "end": 2.38,
+          "value": "C"
+        },
+        {
+          "start": 2.38,
+          "end": 2.45,
+          "value": "B"
+        },
+        {
+          "start": 2.45,
+          "end": 2.59,
+          "value": "G"
+        },
+        {
+          "start": 2.59,
+          "end": 2.73,
+          "value": "B"
+        },
+        {
+          "start": 2.73,
+          "end": 2.87,
+          "value": "H"
+        },
+        {
+          "start": 2.87,
+          "end": 3.01,
+          "value": "C"
+        },
+        {
+          "start": 3.01,
+          "end": 3.16,
+          "value": "A"
+        },
+        {
+          "start": 3.16,
+          "end": 3.23,
+          "value": "B"
+        },
+        {
+          "start": 3.23,
+          "end": 3.36,
+          "value": "C"
+        },
+        {
+          "start": 3.36,
+          "end": 3.64,
+          "value": "F"
+        },
+        {
+          "start": 3.64,
+          "end": 3.73,
+          "value": "A"
+        },
+        {
+          "start": 3.73,
+          "end": 3.89,
+          "value": "C"
+        },
+        {
+          "start": 3.89,
+          "end": 3.93,
+          "value": "X"
+        }
+      ],
+      "startSec": 0.4055,
+      "endSec": 4.339,
+      "startFrame": 12,
+      "endFrame": 130,
+      "words": [
+        {
+          "word": "Three",
+          "start": 0.435,
+          "end": 0.763,
+          "startFrame": 13,
+          "endFrame": 23
+        },
+        {
+          "word": "months",
+          "start": 0.763,
+          "end": 1.155,
+          "startFrame": 23,
+          "endFrame": 35
+        },
+        {
+          "word": "into",
+          "start": 1.155,
+          "end": 1.417,
+          "startFrame": 35,
+          "endFrame": 43
+        },
+        {
+          "word": "my",
+          "start": 1.417,
+          "end": 1.548,
+          "startFrame": 43,
+          "endFrame": 46
+        },
+        {
+          "word": "gym",
+          "start": 1.548,
+          "end": 1.744,
+          "startFrame": 46,
+          "endFrame": 52
+        },
+        {
+          "word": "membership,",
+          "start": 1.744,
+          "end": 2.516,
+          "startFrame": 52,
+          "endFrame": 75
+        },
+        {
+          "word": "and",
+          "start": 2.516,
+          "end": 2.712,
+          "startFrame": 75,
+          "endFrame": 81
+        },
+        {
+          "word": "I",
+          "start": 2.712,
+          "end": 2.778,
+          "startFrame": 81,
+          "endFrame": 83
+        },
+        {
+          "word": "feel",
+          "start": 2.778,
+          "end": 3.039,
+          "startFrame": 83,
+          "endFrame": 91
+        },
+        {
+          "word": "like",
+          "start": 3.039,
+          "end": 3.301,
+          "startFrame": 91,
+          "endFrame": 99
+        },
+        {
+          "word": "a",
+          "start": 3.301,
+          "end": 3.366,
+          "startFrame": 99,
+          "endFrame": 101
+        },
+        {
+          "word": "brand",
+          "start": 3.366,
+          "end": 3.694,
+          "startFrame": 101,
+          "endFrame": 111
+        },
+        {
+          "word": "new",
+          "start": 3.694,
+          "end": 3.89,
+          "startFrame": 111,
+          "endFrame": 117
+        },
+        {
+          "word": "man.",
+          "start": 3.89,
+          "end": 4.295,
+          "startFrame": 117,
+          "endFrame": 129
+        }
+      ]
+    },
+    {
+      "id": "t2",
+      "speaker": "left",
+      "text": "Really? You look the same. How often do you actually go?",
+      "camera": "left",
+      "speakerPose": "shrug",
+      "speakerEmotion": "squint",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug",
+      "voice": "am_adam",
+      "audioFile": "audio/t2.wav",
+      "audioDuration": 2.8395,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.04,
+          "value": "X"
+        },
+        {
+          "start": 0.04,
+          "end": 0.38,
+          "value": "B"
+        },
+        {
+          "start": 0.38,
+          "end": 0.59,
+          "value": "F"
+        },
+        {
+          "start": 0.59,
+          "end": 0.87,
+          "value": "B"
+        },
+        {
+          "start": 0.87,
+          "end": 1.01,
+          "value": "C"
+        },
+        {
+          "start": 1.01,
+          "end": 1.08,
+          "value": "B"
+        },
+        {
+          "start": 1.08,
+          "end": 1.43,
+          "value": "A"
+        },
+        {
+          "start": 1.43,
+          "end": 1.52,
+          "value": "C"
+        },
+        {
+          "start": 1.52,
+          "end": 1.73,
+          "value": "E"
+        },
+        {
+          "start": 1.73,
+          "end": 1.8,
+          "value": "G"
+        },
+        {
+          "start": 1.8,
+          "end": 2.08,
+          "value": "F"
+        },
+        {
+          "start": 2.08,
+          "end": 2.15,
+          "value": "C"
+        },
+        {
+          "start": 2.15,
+          "end": 2.43,
+          "value": "B"
+        },
+        {
+          "start": 2.43,
+          "end": 2.71,
+          "value": "E"
+        },
+        {
+          "start": 2.71,
+          "end": 2.78,
+          "value": "F"
+        },
+        {
+          "start": 2.78,
+          "end": 2.83,
+          "value": "X"
+        }
+      ],
+      "startSec": 4.6566,
+      "endSec": 7.4961,
+      "startFrame": 140,
+      "endFrame": 225,
+      "words": [
+        {
+          "word": "Really?",
+          "start": 4.697,
+          "end": 5.176,
+          "startFrame": 141,
+          "endFrame": 155
+        },
+        {
+          "word": "You",
+          "start": 5.176,
+          "end": 5.332,
+          "startFrame": 155,
+          "endFrame": 160
+        },
+        {
+          "word": "look",
+          "start": 5.332,
+          "end": 5.54,
+          "startFrame": 160,
+          "endFrame": 166
+        },
+        {
+          "word": "the",
+          "start": 5.54,
+          "end": 5.697,
+          "startFrame": 166,
+          "endFrame": 171
+        },
+        {
+          "word": "same.",
+          "start": 5.697,
+          "end": 6.072,
+          "startFrame": 171,
+          "endFrame": 182
+        },
+        {
+          "word": "How",
+          "start": 6.072,
+          "end": 6.228,
+          "startFrame": 182,
+          "endFrame": 187
+        },
+        {
+          "word": "often",
+          "start": 6.228,
+          "end": 6.489,
+          "startFrame": 187,
+          "endFrame": 195
+        },
+        {
+          "word": "do",
+          "start": 6.489,
+          "end": 6.593,
+          "startFrame": 195,
+          "endFrame": 198
+        },
+        {
+          "word": "you",
+          "start": 6.593,
+          "end": 6.749,
+          "startFrame": 198,
+          "endFrame": 202
+        },
+        {
+          "word": "actually",
+          "start": 6.749,
+          "end": 7.166,
+          "startFrame": 202,
+          "endFrame": 215
+        },
+        {
+          "word": "go?",
+          "start": 7.166,
+          "end": 7.437,
+          "startFrame": 215,
+          "endFrame": 223
+        }
+      ]
+    },
+    {
+      "id": "t3",
+      "speaker": "right",
+      "text": "I don't go inside. I just drive past it and feel guilty.",
+      "camera": "right",
+      "speakerPose": "explain",
+      "speakerEmotion": "neutral",
+      "listenerPose": "crossed",
+      "listenerEmotion": "squint",
+      "voice": "am_michael",
+      "audioFile": "audio/t3.wav",
+      "audioDuration": 3.407,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.03,
+          "value": "X"
+        },
+        {
+          "start": 0.03,
+          "end": 0.09,
+          "value": "B"
+        },
+        {
+          "start": 0.09,
+          "end": 0.36,
+          "value": "E"
+        },
+        {
+          "start": 0.36,
+          "end": 0.43,
+          "value": "F"
+        },
+        {
+          "start": 0.43,
+          "end": 0.71,
+          "value": "B"
+        },
+        {
+          "start": 0.71,
+          "end": 0.78,
+          "value": "D"
+        },
+        {
+          "start": 0.78,
+          "end": 1.28,
+          "value": "B"
+        },
+        {
+          "start": 1.28,
+          "end": 1.35,
+          "value": "C"
+        },
+        {
+          "start": 1.35,
+          "end": 1.84,
+          "value": "B"
+        },
+        {
+          "start": 1.84,
+          "end": 1.91,
+          "value": "C"
+        },
+        {
+          "start": 1.91,
+          "end": 1.98,
+          "value": "B"
+        },
+        {
+          "start": 1.98,
+          "end": 2.06,
+          "value": "A"
+        },
+        {
+          "start": 2.06,
+          "end": 2.31,
+          "value": "C"
+        },
+        {
+          "start": 2.31,
+          "end": 2.66,
+          "value": "B"
+        },
+        {
+          "start": 2.66,
+          "end": 2.73,
+          "value": "G"
+        },
+        {
+          "start": 2.73,
+          "end": 3.36,
+          "value": "B"
+        },
+        {
+          "start": 3.36,
+          "end": 3.4,
+          "value": "X"
+        }
+      ],
+      "startSec": 7.8137,
+      "endSec": 11.2207,
+      "startFrame": 234,
+      "endFrame": 337,
+      "words": [
+        {
+          "word": "I",
+          "start": 7.844,
+          "end": 7.913,
+          "startFrame": 235,
+          "endFrame": 237
+        },
+        {
+          "word": "don't",
+          "start": 7.913,
+          "end": 8.188,
+          "startFrame": 237,
+          "endFrame": 246
+        },
+        {
+          "word": "go",
+          "start": 8.188,
+          "end": 8.325,
+          "startFrame": 246,
+          "endFrame": 250
+        },
+        {
+          "word": "inside.",
+          "start": 8.325,
+          "end": 8.958,
+          "startFrame": 250,
+          "endFrame": 269
+        },
+        {
+          "word": "I",
+          "start": 8.958,
+          "end": 9.027,
+          "startFrame": 269,
+          "endFrame": 271
+        },
+        {
+          "word": "just",
+          "start": 9.027,
+          "end": 9.302,
+          "startFrame": 271,
+          "endFrame": 279
+        },
+        {
+          "word": "drive",
+          "start": 9.302,
+          "end": 9.646,
+          "startFrame": 279,
+          "endFrame": 289
+        },
+        {
+          "word": "past",
+          "start": 9.646,
+          "end": 9.922,
+          "startFrame": 289,
+          "endFrame": 298
+        },
+        {
+          "word": "it",
+          "start": 9.922,
+          "end": 10.059,
+          "startFrame": 298,
+          "endFrame": 302
+        },
+        {
+          "word": "and",
+          "start": 10.059,
+          "end": 10.266,
+          "startFrame": 302,
+          "endFrame": 308
+        },
+        {
+          "word": "feel",
+          "start": 10.266,
+          "end": 10.541,
+          "startFrame": 308,
+          "endFrame": 316
+        },
+        {
+          "word": "guilty.",
+          "start": 10.541,
+          "end": 11.174,
+          "startFrame": 316,
+          "endFrame": 335
+        }
+      ]
+    },
+    {
+      "id": "t4",
+      "speaker": "left",
+      "text": "Wait. You pay sixty bucks a month to drive past a building?",
+      "camera": "left",
+      "speakerPose": "chin_think",
+      "speakerEmotion": "shocked",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug",
+      "voice": "am_adam",
+      "audioFile": "audio/t4.wav",
+      "audioDuration": 2.9832,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.04,
+          "value": "X"
+        },
+        {
+          "start": 0.04,
+          "end": 0.1,
+          "value": "F"
+        },
+        {
+          "start": 0.1,
+          "end": 0.15,
+          "value": "C"
+        },
+        {
+          "start": 0.15,
+          "end": 0.32,
+          "value": "B"
+        },
+        {
+          "start": 0.32,
+          "end": 0.4,
+          "value": "F"
+        },
+        {
+          "start": 0.4,
+          "end": 0.47,
+          "value": "A"
+        },
+        {
+          "start": 0.47,
+          "end": 0.64,
+          "value": "C"
+        },
+        {
+          "start": 0.64,
+          "end": 0.99,
+          "value": "B"
+        },
+        {
+          "start": 0.99,
+          "end": 1.07,
+          "value": "A"
+        },
+        {
+          "start": 1.07,
+          "end": 1.27,
+          "value": "C"
+        },
+        {
+          "start": 1.27,
+          "end": 1.41,
+          "value": "B"
+        },
+        {
+          "start": 1.41,
+          "end": 1.49,
+          "value": "A"
+        },
+        {
+          "start": 1.49,
+          "end": 1.9,
+          "value": "B"
+        },
+        {
+          "start": 1.9,
+          "end": 2.04,
+          "value": "C"
+        },
+        {
+          "start": 2.04,
+          "end": 2.11,
+          "value": "B"
+        },
+        {
+          "start": 2.11,
+          "end": 2.19,
+          "value": "A"
+        },
+        {
+          "start": 2.19,
+          "end": 2.4,
+          "value": "C"
+        },
+        {
+          "start": 2.4,
+          "end": 2.47,
+          "value": "B"
+        },
+        {
+          "start": 2.47,
+          "end": 2.55,
+          "value": "A"
+        },
+        {
+          "start": 2.55,
+          "end": 2.93,
+          "value": "B"
+        },
+        {
+          "start": 2.93,
+          "end": 2.98,
+          "value": "X"
+        }
+      ],
+      "startSec": 11.5383,
+      "endSec": 14.5215,
+      "startFrame": 346,
+      "endFrame": 436,
+      "words": [
+        {
+          "word": "Wait.",
+          "start": 11.578,
+          "end": 11.975,
+          "startFrame": 347,
+          "endFrame": 359
+        },
+        {
+          "word": "You",
+          "start": 11.975,
+          "end": 12.141,
+          "startFrame": 359,
+          "endFrame": 364
+        },
+        {
+          "word": "pay",
+          "start": 12.141,
+          "end": 12.306,
+          "startFrame": 364,
+          "endFrame": 369
+        },
+        {
+          "word": "sixty",
+          "start": 12.306,
+          "end": 12.582,
+          "startFrame": 369,
+          "endFrame": 377
+        },
+        {
+          "word": "bucks",
+          "start": 12.582,
+          "end": 12.858,
+          "startFrame": 377,
+          "endFrame": 386
+        },
+        {
+          "word": "a",
+          "start": 12.858,
+          "end": 12.913,
+          "startFrame": 386,
+          "endFrame": 387
+        },
+        {
+          "word": "month",
+          "start": 12.913,
+          "end": 13.189,
+          "startFrame": 387,
+          "endFrame": 396
+        },
+        {
+          "word": "to",
+          "start": 13.189,
+          "end": 13.299,
+          "startFrame": 396,
+          "endFrame": 399
+        },
+        {
+          "word": "drive",
+          "start": 13.299,
+          "end": 13.575,
+          "startFrame": 399,
+          "endFrame": 407
+        },
+        {
+          "word": "past",
+          "start": 13.575,
+          "end": 13.795,
+          "startFrame": 407,
+          "endFrame": 414
+        },
+        {
+          "word": "a",
+          "start": 13.795,
+          "end": 13.851,
+          "startFrame": 414,
+          "endFrame": 416
+        },
+        {
+          "word": "building?",
+          "start": 13.851,
+          "end": 14.468,
+          "startFrame": 416,
+          "endFrame": 434
+        }
+      ]
+    },
+    {
+      "id": "t5",
+      "speaker": "right",
+      "text": "Hey, guilt burns calories! Plus, I bought two hundred bucks of gym gear.",
+      "camera": "right",
+      "speakerPose": "point",
+      "speakerEmotion": "angry",
+      "listenerPose": "crossed",
+      "listenerEmotion": "annoyed",
+      "voice": "am_michael",
+      "audioFile": "audio/t5.wav",
+      "audioDuration": 4.4501,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.03,
+          "value": "X"
+        },
+        {
+          "start": 0.03,
+          "end": 0.19,
+          "value": "C"
+        },
+        {
+          "start": 0.19,
+          "end": 0.47,
+          "value": "B"
+        },
+        {
+          "start": 0.47,
+          "end": 0.55,
+          "value": "A"
+        },
+        {
+          "start": 0.55,
+          "end": 0.78,
+          "value": "E"
+        },
+        {
+          "start": 0.78,
+          "end": 1.13,
+          "value": "C"
+        },
+        {
+          "start": 1.13,
+          "end": 1.34,
+          "value": "E"
+        },
+        {
+          "start": 1.34,
+          "end": 1.84,
+          "value": "B"
+        },
+        {
+          "start": 1.84,
+          "end": 1.96,
+          "value": "A"
+        },
+        {
+          "start": 1.96,
+          "end": 2.08,
+          "value": "H"
+        },
+        {
+          "start": 2.08,
+          "end": 2.15,
+          "value": "C"
+        },
+        {
+          "start": 2.15,
+          "end": 2.5,
+          "value": "B"
+        },
+        {
+          "start": 2.5,
+          "end": 2.57,
+          "value": "C"
+        },
+        {
+          "start": 2.57,
+          "end": 2.66,
+          "value": "A"
+        },
+        {
+          "start": 2.66,
+          "end": 2.8,
+          "value": "E"
+        },
+        {
+          "start": 2.8,
+          "end": 3.15,
+          "value": "F"
+        },
+        {
+          "start": 3.15,
+          "end": 3.36,
+          "value": "B"
+        },
+        {
+          "start": 3.36,
+          "end": 3.44,
+          "value": "A"
+        },
+        {
+          "start": 3.44,
+          "end": 3.6,
+          "value": "C"
+        },
+        {
+          "start": 3.6,
+          "end": 3.74,
+          "value": "B"
+        },
+        {
+          "start": 3.74,
+          "end": 3.81,
+          "value": "G"
+        },
+        {
+          "start": 3.81,
+          "end": 4.02,
+          "value": "B"
+        },
+        {
+          "start": 4.02,
+          "end": 4.1,
+          "value": "A"
+        },
+        {
+          "start": 4.1,
+          "end": 4.41,
+          "value": "B"
+        },
+        {
+          "start": 4.41,
+          "end": 4.45,
+          "value": "X"
+        }
+      ],
+      "startSec": 14.8391,
+      "endSec": 19.2892,
+      "startFrame": 445,
+      "endFrame": 579,
+      "words": [
+        {
+          "word": "Hey,",
+          "start": 14.869,
+          "end": 15.188,
+          "startFrame": 446,
+          "endFrame": 456
+        },
+        {
+          "word": "guilt",
+          "start": 15.188,
+          "end": 15.519,
+          "startFrame": 456,
+          "endFrame": 466
+        },
+        {
+          "word": "burns",
+          "start": 15.519,
+          "end": 15.851,
+          "startFrame": 466,
+          "endFrame": 476
+        },
+        {
+          "word": "calories!",
+          "start": 15.851,
+          "end": 16.595,
+          "startFrame": 476,
+          "endFrame": 498
+        },
+        {
+          "word": "Plus,",
+          "start": 16.595,
+          "end": 16.979,
+          "startFrame": 498,
+          "endFrame": 509
+        },
+        {
+          "word": "I",
+          "start": 16.979,
+          "end": 17.046,
+          "startFrame": 509,
+          "endFrame": 511
+        },
+        {
+          "word": "bought",
+          "start": 17.046,
+          "end": 17.444,
+          "startFrame": 511,
+          "endFrame": 523
+        },
+        {
+          "word": "two",
+          "start": 17.444,
+          "end": 17.643,
+          "startFrame": 523,
+          "endFrame": 529
+        },
+        {
+          "word": "hundred",
+          "start": 17.643,
+          "end": 18.108,
+          "startFrame": 529,
+          "endFrame": 543
+        },
+        {
+          "word": "bucks",
+          "start": 18.108,
+          "end": 18.439,
+          "startFrame": 543,
+          "endFrame": 553
+        },
+        {
+          "word": "of",
+          "start": 18.439,
+          "end": 18.572,
+          "startFrame": 553,
+          "endFrame": 557
+        },
+        {
+          "word": "gym",
+          "start": 18.572,
+          "end": 18.771,
+          "startFrame": 557,
+          "endFrame": 563
+        },
+        {
+          "word": "gear.",
+          "start": 18.771,
+          "end": 19.249,
+          "startFrame": 563,
+          "endFrame": 577
+        }
+      ]
+    },
+    {
+      "id": "t6",
+      "speaker": "left",
+      "text": "Let me guess, you wear it exclusively on the couch.",
+      "camera": "left",
+      "speakerPose": "crossed",
+      "speakerEmotion": "annoyed",
+      "listenerPose": "shrug",
+      "listenerEmotion": "neutral",
+      "voice": "am_adam",
+      "audioFile": "audio/t6.wav",
+      "audioDuration": 2.3731,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.05,
+          "value": "X"
+        },
+        {
+          "start": 0.05,
+          "end": 0.08,
+          "value": "B"
+        },
+        {
+          "start": 0.08,
+          "end": 0.16,
+          "value": "A"
+        },
+        {
+          "start": 0.16,
+          "end": 0.22,
+          "value": "B"
+        },
+        {
+          "start": 0.22,
+          "end": 0.49,
+          "value": "C"
+        },
+        {
+          "start": 0.49,
+          "end": 0.66,
+          "value": "B"
+        },
+        {
+          "start": 0.66,
+          "end": 0.86,
+          "value": "F"
+        },
+        {
+          "start": 0.86,
+          "end": 0.93,
+          "value": "C"
+        },
+        {
+          "start": 0.93,
+          "end": 1.14,
+          "value": "B"
+        },
+        {
+          "start": 1.14,
+          "end": 1.42,
+          "value": "F"
+        },
+        {
+          "start": 1.42,
+          "end": 1.56,
+          "value": "B"
+        },
+        {
+          "start": 1.56,
+          "end": 1.63,
+          "value": "G"
+        },
+        {
+          "start": 1.63,
+          "end": 1.7,
+          "value": "B"
+        },
+        {
+          "start": 1.7,
+          "end": 1.84,
+          "value": "D"
+        },
+        {
+          "start": 1.84,
+          "end": 2.12,
+          "value": "C"
+        },
+        {
+          "start": 2.12,
+          "end": 2.19,
+          "value": "E"
+        },
+        {
+          "start": 2.19,
+          "end": 2.33,
+          "value": "B"
+        },
+        {
+          "start": 2.33,
+          "end": 2.37,
+          "value": "X"
+        }
+      ],
+      "startSec": 19.6068,
+      "endSec": 21.9799,
+      "startFrame": 588,
+      "endFrame": 659,
+      "words": [
+        {
+          "word": "Let",
+          "start": 19.657,
+          "end": 19.809,
+          "startFrame": 590,
+          "endFrame": 594
+        },
+        {
+          "word": "me",
+          "start": 19.809,
+          "end": 19.91,
+          "startFrame": 594,
+          "endFrame": 597
+        },
+        {
+          "word": "guess,",
+          "start": 19.91,
+          "end": 20.255,
+          "startFrame": 597,
+          "endFrame": 608
+        },
+        {
+          "word": "you",
+          "start": 20.255,
+          "end": 20.407,
+          "startFrame": 608,
+          "endFrame": 612
+        },
+        {
+          "word": "wear",
+          "start": 20.407,
+          "end": 20.609,
+          "startFrame": 612,
+          "endFrame": 618
+        },
+        {
+          "word": "it",
+          "start": 20.609,
+          "end": 20.711,
+          "startFrame": 618,
+          "endFrame": 621
+        },
+        {
+          "word": "exclusively",
+          "start": 20.711,
+          "end": 21.268,
+          "startFrame": 621,
+          "endFrame": 638
+        },
+        {
+          "word": "on",
+          "start": 21.268,
+          "end": 21.369,
+          "startFrame": 638,
+          "endFrame": 641
+        },
+        {
+          "word": "the",
+          "start": 21.369,
+          "end": 21.521,
+          "startFrame": 641,
+          "endFrame": 646
+        },
+        {
+          "word": "couch.",
+          "start": 21.521,
+          "end": 21.937,
+          "startFrame": 646,
+          "endFrame": 658
+        }
+      ]
+    },
+    {
+      "id": "t7",
+      "speaker": "right",
+      "text": "Wrong. I also wear the running shoes to sprint for my DoorDash.",
+      "camera": "right",
+      "speakerPose": "explain",
+      "speakerEmotion": "smug",
+      "listenerPose": "crossed",
+      "listenerEmotion": "squint",
+      "voice": "am_michael",
+      "audioFile": "audio/t7.wav",
+      "audioDuration": 3.6072,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.04,
+          "value": "X"
+        },
+        {
+          "start": 0.04,
+          "end": 0.57,
+          "value": "E"
+        },
+        {
+          "start": 0.57,
+          "end": 0.62,
+          "value": "X"
+        },
+        {
+          "start": 0.62,
+          "end": 0.69,
+          "value": "C"
+        },
+        {
+          "start": 0.69,
+          "end": 0.75,
+          "value": "B"
+        },
+        {
+          "start": 0.75,
+          "end": 0.96,
+          "value": "E"
+        },
+        {
+          "start": 0.96,
+          "end": 1.03,
+          "value": "B"
+        },
+        {
+          "start": 1.03,
+          "end": 1.1,
+          "value": "E"
+        },
+        {
+          "start": 1.1,
+          "end": 1.24,
+          "value": "F"
+        },
+        {
+          "start": 1.24,
+          "end": 1.38,
+          "value": "B"
+        },
+        {
+          "start": 1.38,
+          "end": 1.45,
+          "value": "C"
+        },
+        {
+          "start": 1.45,
+          "end": 1.73,
+          "value": "B"
+        },
+        {
+          "start": 1.73,
+          "end": 2.29,
+          "value": "F"
+        },
+        {
+          "start": 2.29,
+          "end": 2.37,
+          "value": "A"
+        },
+        {
+          "start": 2.37,
+          "end": 2.59,
+          "value": "B"
+        },
+        {
+          "start": 2.59,
+          "end": 2.66,
+          "value": "G"
+        },
+        {
+          "start": 2.66,
+          "end": 2.73,
+          "value": "B"
+        },
+        {
+          "start": 2.73,
+          "end": 2.81,
+          "value": "A"
+        },
+        {
+          "start": 2.81,
+          "end": 2.87,
+          "value": "C"
+        },
+        {
+          "start": 2.87,
+          "end": 3.11,
+          "value": "F"
+        },
+        {
+          "start": 3.11,
+          "end": 3.17,
+          "value": "E"
+        },
+        {
+          "start": 3.17,
+          "end": 3.42,
+          "value": "C"
+        },
+        {
+          "start": 3.42,
+          "end": 3.56,
+          "value": "B"
+        },
+        {
+          "start": 3.56,
+          "end": 3.6,
+          "value": "X"
+        }
+      ],
+      "startSec": 22.2975,
+      "endSec": 25.9047,
+      "startFrame": 669,
+      "endFrame": 777,
+      "words": [
+        {
+          "word": "Wrong.",
+          "start": 22.337,
+          "end": 22.849,
+          "startFrame": 670,
+          "endFrame": 685
+        },
+        {
+          "word": "I",
+          "start": 22.849,
+          "end": 22.912,
+          "startFrame": 685,
+          "endFrame": 687
+        },
+        {
+          "word": "also",
+          "start": 22.912,
+          "end": 23.161,
+          "startFrame": 687,
+          "endFrame": 695
+        },
+        {
+          "word": "wear",
+          "start": 23.161,
+          "end": 23.411,
+          "startFrame": 695,
+          "endFrame": 702
+        },
+        {
+          "word": "the",
+          "start": 23.411,
+          "end": 23.598,
+          "startFrame": 702,
+          "endFrame": 708
+        },
+        {
+          "word": "running",
+          "start": 23.598,
+          "end": 24.035,
+          "startFrame": 708,
+          "endFrame": 721
+        },
+        {
+          "word": "shoes",
+          "start": 24.035,
+          "end": 24.347,
+          "startFrame": 721,
+          "endFrame": 730
+        },
+        {
+          "word": "to",
+          "start": 24.347,
+          "end": 24.472,
+          "startFrame": 730,
+          "endFrame": 734
+        },
+        {
+          "word": "sprint",
+          "start": 24.472,
+          "end": 24.846,
+          "startFrame": 734,
+          "endFrame": 745
+        },
+        {
+          "word": "for",
+          "start": 24.846,
+          "end": 25.034,
+          "startFrame": 745,
+          "endFrame": 751
+        },
+        {
+          "word": "my",
+          "start": 25.034,
+          "end": 25.158,
+          "startFrame": 751,
+          "endFrame": 755
+        },
+        {
+          "word": "DoorDash.",
+          "start": 25.158,
+          "end": 25.857,
+          "startFrame": 755,
+          "endFrame": 776
+        }
+      ]
+    },
+    {
+      "id": "t8",
+      "speaker": "left",
+      "text": "Bro, cancel the gym. Just tip the pizza guy directly.",
+      "camera": "wide",
+      "speakerPose": "shrug",
+      "speakerEmotion": "annoyed",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug",
+      "voice": "am_adam",
+      "audioFile": "audio/t8.wav",
+      "audioDuration": 3.0391,
+      "mouthCues": [
+        {
+          "start": 0,
+          "end": 0.03,
+          "value": "A"
+        },
+        {
+          "start": 0.03,
+          "end": 0.19,
+          "value": "E"
+        },
+        {
+          "start": 0.19,
+          "end": 0.54,
+          "value": "C"
+        },
+        {
+          "start": 0.54,
+          "end": 0.75,
+          "value": "B"
+        },
+        {
+          "start": 0.75,
+          "end": 0.82,
+          "value": "C"
+        },
+        {
+          "start": 0.82,
+          "end": 1.03,
+          "value": "B"
+        },
+        {
+          "start": 1.03,
+          "end": 1.41,
+          "value": "A"
+        },
+        {
+          "start": 1.41,
+          "end": 1.67,
+          "value": "B"
+        },
+        {
+          "start": 1.67,
+          "end": 1.7,
+          "value": "A"
+        },
+        {
+          "start": 1.7,
+          "end": 1.78,
+          "value": "C"
+        },
+        {
+          "start": 1.78,
+          "end": 1.86,
+          "value": "A"
+        },
+        {
+          "start": 1.86,
+          "end": 2.08,
+          "value": "B"
+        },
+        {
+          "start": 2.08,
+          "end": 2.36,
+          "value": "C"
+        },
+        {
+          "start": 2.36,
+          "end": 2.99,
+          "value": "B"
+        },
+        {
+          "start": 2.99,
+          "end": 3.03,
+          "value": "X"
+        }
+      ],
+      "startSec": 26.2223,
+      "endSec": 29.2614,
+      "startFrame": 787,
+      "endFrame": 878,
+      "words": [
+        {
+          "word": "Bro,",
+          "start": 26.222,
+          "end": 26.514,
+          "startFrame": 787,
+          "endFrame": 795
+        },
+        {
+          "word": "cancel",
+          "start": 26.514,
+          "end": 26.879,
+          "startFrame": 795,
+          "endFrame": 806
+        },
+        {
+          "word": "the",
+          "start": 26.879,
+          "end": 27.061,
+          "startFrame": 806,
+          "endFrame": 812
+        },
+        {
+          "word": "gym.",
+          "start": 27.061,
+          "end": 27.438,
+          "startFrame": 812,
+          "endFrame": 823
+        },
+        {
+          "word": "Just",
+          "start": 27.438,
+          "end": 27.681,
+          "startFrame": 823,
+          "endFrame": 830
+        },
+        {
+          "word": "tip",
+          "start": 27.681,
+          "end": 27.863,
+          "startFrame": 830,
+          "endFrame": 836
+        },
+        {
+          "word": "the",
+          "start": 27.863,
+          "end": 28.045,
+          "startFrame": 836,
+          "endFrame": 841
+        },
+        {
+          "word": "pizza",
+          "start": 28.045,
+          "end": 28.349,
+          "startFrame": 841,
+          "endFrame": 850
+        },
+        {
+          "word": "guy",
+          "start": 28.349,
+          "end": 28.532,
+          "startFrame": 850,
+          "endFrame": 856
+        },
+        {
+          "word": "directly.",
+          "start": 28.532,
+          "end": 29.212,
+          "startFrame": 856,
+          "endFrame": 876
+        }
+      ]
+    }
+  ]
+}

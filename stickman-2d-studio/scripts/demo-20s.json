@@ -1,0 +1,90 @@
+{
+  "title": "Work smart, not hard",
+  "durationSec": 20,
+  "fps": 30,
+  "width": 1080,
+  "height": 1920,
+  "speed": 1.08,
+  "leadInSec": 0.25,
+  "turnGapSec": 0.26,
+  "tailSec": 0.45,
+  "bgFile": "assets/bar-bg.png",
+  "bgmFile": "audio/bgm-pad.wav",
+  "bgmVolume": 0.14,
+  "speakers": {
+    "left": {
+      "id": "left",
+      "name": "Sam",
+      "voice": "am_adam",
+      "glasses": false
+    },
+    "right": {
+      "id": "right",
+      "name": "Leo",
+      "voice": "am_michael",
+      "glasses": true
+    }
+  },
+  "turns": [
+    {
+      "id": "t1",
+      "speaker": "right",
+      "text": "I worked half the hours this week and my boss loved it.",
+      "camera": "wide",
+      "speakerPose": "point",
+      "speakerEmotion": "smug",
+      "listenerPose": "crossed",
+      "listenerEmotion": "neutral"
+    },
+    {
+      "id": "t2",
+      "speaker": "left",
+      "text": "How? Did you finally learn to finish things faster?",
+      "camera": "left",
+      "speakerPose": "shrug",
+      "speakerEmotion": "squint",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug"
+    },
+    {
+      "id": "t3",
+      "speaker": "right",
+      "text": "No. I automated the boring emails with one script.",
+      "camera": "right",
+      "speakerPose": "explain",
+      "speakerEmotion": "neutral",
+      "listenerPose": "crossed",
+      "listenerEmotion": "annoyed"
+    },
+    {
+      "id": "t4",
+      "speaker": "left",
+      "text": "Wait, so what did you do the other four hours?",
+      "camera": "left",
+      "speakerPose": "chin_think",
+      "speakerEmotion": "shocked",
+      "listenerPose": "rest_lap",
+      "listenerEmotion": "smug"
+    },
+    {
+      "id": "t5",
+      "speaker": "right",
+      "text": "I made sure my Slack dot stayed green, obviously!",
+      "camera": "right",
+      "speakerPose": "point",
+      "speakerEmotion": "angry",
+      "listenerPose": "crossed",
+      "listenerEmotion": "squint"
+    },
+    {
+      "id": "t6",
+      "speaker": "left",
+      "text": "Bro, that's not working smart. That's elite hiding.",
+      "camera": "wide",
+      "speakerPose": "crossed",
+      "speakerEmotion": "annoyed",
+      "listenerPose": "shrug",
+      "listenerEmotion": "smug"
+    }
+  ]
+}
