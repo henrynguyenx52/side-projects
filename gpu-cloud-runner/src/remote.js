@@ -190,6 +190,8 @@ const VIDEO_API_MODELS = {
   minimax_h3_codecopsd_extra: { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
   'minimax-h3-codecopsd-extra-fp16': { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd-extra-fp16' },
   minimax_h3_codecopsd_extra_fp16: { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd_extra_fp16' },
+  'minimax-h3-codecopsd-motion-transfer': { preset: 'minimax_h3_codecopsd_motion_transfer', task: 'ref2va', turbo: false, codecopsdExtra: true, removeVideoBg: true, dropRate: 75, keepVideoAudio: true, modelId: 'minimax-h3-codecopsd-motion-transfer' },
+  minimax_h3_codecopsd_motion_transfer: { preset: 'minimax_h3_codecopsd_motion_transfer', task: 'ref2va', turbo: false, codecopsdExtra: true, removeVideoBg: true, dropRate: 75, keepVideoAudio: true, modelId: 'minimax-h3-codecopsd-motion-transfer' },
   'minimax-h3-ref2va-8step-sol-fp16': { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
   minimax_h3_ref2va_8step_sol_fp16: { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
 };
@@ -222,6 +224,7 @@ export function buildMiniMaxH3CommandTemplate({
   gpuVideoEncode = true,
   generateAudio = true,
   keepVideoAudio = false,
+  removeVideoBg = false,
   facefusionHyperswap = false,
   precision = 'auto',
   ref2vaModel = 'base',
@@ -298,6 +301,7 @@ export function buildMiniMaxH3CommandTemplate({
       }
       if (!gpuVideoEncode) parts.push('--no-gpu-encode');
       if (!generateAudio) parts.push('--no-audio');
+      if (removeVideoBg) parts.push('--remove-video-bg');
       if (facefusionHyperswap) parts.push('--facefusion-hyperswap');
     } else {
       parts.push(`--ref-size ${cleanRefSize}`);

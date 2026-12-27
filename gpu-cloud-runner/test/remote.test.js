@@ -441,4 +441,26 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate support sharp 8-s
     facefusionHyperswap: true,
   });
   assert.match(codecopsdWithFaceFusion, /--codecopsd-extra .*--facefusion-hyperswap --output-dir/);
+
+  const motionModel = normalizeVideoApiModel('minimax-h3-codecopsd-motion-transfer');
+  assert.equal(motionModel.preset, 'minimax_h3_codecopsd_motion_transfer');
+  assert.equal(motionModel.codecopsdExtra, true);
+  assert.equal(motionModel.removeVideoBg, true);
+  assert.equal(motionModel.dropRate, 75);
+  assert.equal(motionModel.keepVideoAudio, true);
+
+  const motionCmd = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    duration: 15,
+    codecopsdExtra: true,
+    removeVideoBg: true,
+    dropRate: 75,
+    hasVideos: true,
+    keepVideoAudio: true,
+    upscalePreset: 'rtx_vsr_upscale',
+  });
+  assert.match(
+    motionCmd,
+    /--codecopsd-extra .*--drop-rate 75 .*--remove-video-bg .*--videos \{videos\} --keep-video-audio .*--upscale-preset rtx_vsr_upscale --output-dir/,
+  );
 });

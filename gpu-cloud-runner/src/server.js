@@ -71,6 +71,7 @@ const minimaxH3Ref2vaPresets = [
   'minimax_h3_ref2va_turbo_8step',
   'minimax_h3_codecopsd_extra',
   'minimax_h3_codecopsd_extra_fp16',
+  'minimax_h3_codecopsd_motion_transfer',
   'minimax_h3_ref2va_8step_sol_fp16',
 ];
 const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
@@ -670,6 +671,7 @@ app.get('/api/v1/models', (_req, res) => {
       { id: 'minimax-h3-ref2va-turbo', label: 'MiniMax H3 Ref2VA · Turbo (4 steps · Khoá nhân vật)', type: 'video', modelInfo: refCapabilities },
       { id: 'minimax-h3-ref2va-turbo-8step', label: 'MiniMax H3 Ref2VA · Turbo (8 steps · 768p Khoá nhân vật)', type: 'video', modelInfo: refCapabilities },
       { id: 'minimax-h3-codecopsd-extra', label: 'MiniMax H3 Ref2VA · CodecOPSD Extra (6 steps · Thay nền + Audio)', type: 'video', modelInfo: refCapabilities },
+      { id: 'minimax-h3-codecopsd-motion-transfer', label: 'MiniMax H3 Ref2VA · CodecOPSD Extra Motion Transfer (6 steps · Tách nền Video RVM + RTX VSR)', type: 'video', modelInfo: refCapabilities },
       { id: 'minimax-h3-ref2va', label: 'MiniMax H3 Ref2VA · Standard (20 steps · Khoá nhân vật)', type: 'video', modelInfo: refCapabilities },
     ],
   });
@@ -683,7 +685,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
     const ssh = sshConfigFromCommandText(sshCommand);
     const remoteBase = validateRemoteBase(req.body?.remoteBase || savedConfig.remoteBase || `/home/${ssh.username}/gpu-jobs`);
     const prompt = String(req.body?.prompt || '').trim();
-    const { preset, task, turbo, turboSteps, codecopsdExtra, sharp8Step, fp16Vae, solDenseBlocks, modelId } = normalizeVideoApiModel(req.body?.model);
+    const { preset, task, turbo, turboSteps, codecopsdExtra, sharp8Step, fp16Vae, solDenseBlocks, removeVideoBg: modelRemoveVideoBg, dropRate: modelDropRate, keepVideoAudio: modelKeepVideoAudio, modelId } = normalizeVideoApiModel(req.body?.model);
     const duration = req.body?.duration ?? 7;
     const precision = req.body?.precision ?? 'auto';
     const ref2vaModel = req.body?.ref2vaModel ?? 'base';
@@ -693,13 +695,18 @@ app.post('/api/v1/video/generations', async (req, res) => {
     const codecopsdEnabled = req.body?.codecopsdEnabled !== false && req.body?.codecopsdEnabled !== 'false';
     const solAttn = req.body?.solAttn !== false && req.body?.solAttn !== 'false';
     const codecPruning = req.body?.codecPruning ?? 'default';
-    const dropRate = req.body?.dropRate ?? 66;
+    const dropRate = req.body?.dropRate ?? modelDropRate ?? 66;
     const pictureSize = req.body?.pictureSize ?? 'adjusted';
     const videoSize = req.body?.videoSize ?? 'adjusted';
     const vlmPrecision = req.body?.vlmPrecision ?? 'bf16';
     const gpuVideoEncode = req.body?.gpuVideoEncode !== false && req.body?.gpuVideoEncode !== 'false';
     const generateAudio = req.body?.generateAudio !== false && req.body?.generateAudio !== 'false';
-    const keepVideoAudio = req.body?.keepVideoAudio === true || req.body?.keepVideoAudio === 'true';
+    const keepVideoAudio = req.body?.keepVideoAudio !== undefined
+      ? (req.body?.keepVideoAudio === true || req.body?.keepVideoAudio === 'true')
+      : Boolean(modelKeepVideoAudio);
+    const removeVideoBg = req.body?.removeVideoBg !== undefined
+      ? (req.body?.removeVideoBg === true || req.body?.removeVideoBg === 'true')
+      : Boolean(modelRemoveVideoBg);
     const facefusionHyperswap = req.body?.facefusionHyperswap === true || req.body?.facefusionHyperswap === 'true';
     const startSeconds = req.body?.start ?? 0;
     const upscalePreset = req.body?.upscalePreset ?? 'none';
@@ -741,6 +748,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       gpuVideoEncode,
       generateAudio,
       keepVideoAudio,
+      removeVideoBg,
       facefusionHyperswap,
       precision,
       ref2vaModel,
@@ -926,6 +934,14 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     }
     if (isMiniMaxRun && !isMiniMaxRef2va && (req.files?.videos || []).length) {
       throw new Error('MiniMax H3 FL2VA chỉ nhận ảnh tham chiếu, không nhận video');
+    }
+    if (preset === 'minimax_h3_codecopsd_motion_transfer') {
+      if (!(req.files?.images || []).length) {
+        throw new Error('CodecOPSD Extra Motion Transfer cần ít nhất 1 ảnh nhân vật/nền (<Picture 1>..)');
+      }
+      if (!(req.files?.videos || []).length) {
+        throw new Error('CodecOPSD Extra Motion Transfer cần ít nhất 1 video driving (<Video 1>) để tách nền RVM và lấy chuyển động');
+      }
     }
     if (isMiniMaxRef2va && (req.files?.videos || []).length > 3) {
       throw new Error('MiniMax H3 Ref2VA chỉ nhận tối đa 3 video tham chiếu (<Video 1>..3)');

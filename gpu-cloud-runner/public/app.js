@@ -73,6 +73,7 @@ const codecopsdVideoSize = document.querySelector('#codecopsd-video-size');
 const codecopsdPruning = document.querySelector('#codecopsd-pruning');
 const codecopsdSolAttn = document.querySelector('#codecopsd-sol-attn');
 const codecopsdKeepAudio = document.querySelector('#codecopsd-keep-audio');
+const codecopsdRemoveVideoBg = document.querySelector('#codecopsd-remove-video-bg');
 const codecopsdFaceFusion = document.querySelector('#codecopsd-facefusion-hyperswap');
 const swapOptions = document.querySelector('#swap-options');
 const swapDuration = document.querySelector('#swap-duration');
@@ -133,9 +134,15 @@ const minimaxH3Ref2vaPresets = [
   'minimax_h3_ref2va_turbo_8step',
   'minimax_h3_codecopsd_extra',
   'minimax_h3_codecopsd_extra_fp16',
+  'minimax_h3_codecopsd_motion_transfer',
   'minimax_h3_ref2va_8step_sol_fp16',
 ];
-const minimaxH3CodecopsdPresets = ['minimax_h3_codecopsd_extra', 'minimax_h3_codecopsd_extra_fp16'];
+const minimaxH3CodecopsdPresets = [
+  'minimax_h3_codecopsd_extra',
+  'minimax_h3_codecopsd_extra_fp16',
+  'minimax_h3_codecopsd_motion_transfer',
+];
+const minimaxH3CodecopsdMotionPreset = 'minimax_h3_codecopsd_motion_transfer';
 const minimaxH3RunPresets = [...minimaxH3Fl2vaPresets, ...minimaxH3Ref2vaPresets];
 const minimaxH3SwapPresets = ['minimax_h3_character_swap'];
 const seedvr2Presets = ['seedvr2_upscale'];
@@ -166,6 +173,7 @@ const presetCommands = {
   minimax_h3_ref2va_turbo_8step: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --turbo-8step --precision auto --output-dir {output_dir}`,
   minimax_h3_codecopsd_extra: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --codecopsd-extra --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --precision auto --output-dir {output_dir}`,
   minimax_h3_codecopsd_extra_fp16: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --codecopsd-extra --fp16-vae --sol-dense-blocks 0,1,47,48,49 --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --precision auto --output-dir {output_dir}`,
+  minimax_h3_codecopsd_motion_transfer: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --codecopsd-extra --drop-rate 75 --images {images} --prompt {prompt} --duration 15 --precision auto --output-dir {output_dir}`,
   minimax_h3_ref2va_8step_sol_fp16: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --task ref2va --sharp-8step --images {images} --prompt {prompt} --duration 7 --ratio 9:16 --ref-size max --precision auto --output-dir {output_dir}`,
   minimax_h3_character_swap: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --images {images} --video {videos} --prompt {prompt} --prop {prop} --duration 5 --start 0 --precision auto --output-dir {output_dir}`,
   seedvr2_upscale: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --dit-model seedvr2_7b_int8_convrot.safetensors --short-edge 1080 --color-correction lab --output-dir {output_dir}`,
@@ -333,6 +341,7 @@ function syncMiniMaxCommand() {
   cmd = cmd.replace(/\s+--videos\s+\{videos\}/g, '');
   cmd = cmd.replace(/\s+--start\s+\S+/g, '');
   cmd = cmd.replace(/\s+--keep-video-audio/g, '');
+  cmd = cmd.replace(/\s+--remove-video-bg/g, '');
   const rawStart = Number.parseFloat(minimaxStart?.value || '0');
   const start = Number.isFinite(rawStart) && rawStart > 0 ? String(rawStart) : '';
   if (isRef2va && selectedVideos.length > 0) {
@@ -343,6 +352,11 @@ function syncMiniMaxCommand() {
     if (isCodecopsd && codecopsdKeepAudio?.checked) {
       cmd = cmd.replace('--output-dir', '--keep-video-audio --output-dir');
     }
+    if (isCodecopsd && codecopsdRemoveVideoBg?.checked) {
+      cmd = cmd.replace('--output-dir', '--remove-video-bg --output-dir');
+    }
+  } else if (preset === minimaxH3CodecopsdMotionPreset && codecopsdRemoveVideoBg?.checked) {
+    cmd = cmd.replace('--output-dir', '--remove-video-bg --output-dir');
   }
 
   cmd = cmd.replace(/\s+--audios\s+\{audios\}/g, '');
@@ -531,6 +545,14 @@ function updatePreset() {
   minimaxGuideWrap.classList.toggle('hidden', !isMiniMaxRef2va || isCodecopsd);
   codecopsdOptions?.classList.toggle('hidden', !isCodecopsd);
   if (!isMiniMaxRef2va || isCodecopsd) minimaxGuideFirst.checked = false;
+  if (preset === minimaxH3CodecopsdMotionPreset) {
+    if (minimaxResolution) minimaxResolution.value = '640x1152';
+    if (minimaxUpscalePreset) minimaxUpscalePreset.value = rtxVsrPreset;
+    if (codecopsdRemoveVideoBg) codecopsdRemoveVideoBg.checked = true;
+    if (codecopsdKeepAudio) codecopsdKeepAudio.checked = true;
+  } else if (isCodecopsd) {
+    if (codecopsdRemoveVideoBg) codecopsdRemoveVideoBg.checked = false;
+  }
   if (isMiniMaxRun) {
     syncMiniMaxCommand();
     syncMiniMaxResolution(minimaxResolution.value);
@@ -635,6 +657,7 @@ function updatePreset() {
     minimax_h3_ref2va_turbo_8step: ['MiniMax H3 Ref2VA · Turbo 8 steps + Audio', 'Dùng LoRA lightx2v Ref2V 8-step v1.1 (768p) để khoá mặt/dáng/giọng chi tiết hơn bản 4 steps. Chọn tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>); thêm --guide-first để ghim <Picture 1> làm Frame 0.'],
     minimax_h3_codecopsd_extra: ['MiniMax H3 Ref2VA · CodecOPSD Extra Accelerated (6 steps)', 'Tích hợp chính thức CodecOPSD + Pika H3 Flex (6 steps) + TAEH3 + Sol-Attn + Sol-H3-VAE + NVENC. Hỗ trợ ảnh-only (VD: <Picture 1> người, <Picture 2> outfit, <Picture 3> background) hoặc thay nền theo động tác từ <Video 1> (tuỳ chọn).'],
     minimax_h3_codecopsd_extra_fp16: ['MiniMax H3 Ref2VA · CodecOPSD Extra Nét (6 steps · VAE FP16 + Dense cuối)', 'Giữ nguyên tốc độ CodecOPSD Extra (Pika H3 Flex 6 steps + CodecOPSD Pruning + NVENC) và chỉ đổi 2 điểm: (1) dùng Video VAE FP16 gốc (minimax_h3_video_vae_fp16) cho cả encode & decode, (2) mở thêm 3 block cuối thành dense trong Sol-Attn ("0, 1, 47, 48, 49") để làm nét mặt, bàn tay, răng và môi (chỉ chậm hơn ~10–15%).'],
+    minimax_h3_codecopsd_motion_transfer: ['MiniMax H3 Ref2VA · CodecOPSD Extra Motion Transfer (6 steps · Tách nền Video RVM + 640×1152 + RTX VSR)', 'Tự động tách nền <Video 1> bằng RVM MobileNetV3 sang nền xám trơn (giữ nguyên audio gốc) trước khi chạy CodecOPSD Extra (drop_rate=75, mặc định 640×1152 + Auto-upscale RTX VSR 1080p). Tránh xung đột nền gốc với <Picture N> (hết lỗi chồng hình/bóng ma) và rút thời gian 15s trên L4 xuống ~11–13 phút.'],
     minimax_h3_ref2va_8step_sol_fp16: ['MiniMax H3 Ref2VA · 8 steps Nét (Sol-Attn + VAE FP16 + Audio)', 'Kết hợp LightX2V 8-step v1.1 (768p) + Sol-Attn (giữ full dense ở 2 block đầu & 2 block cuối "0, 1, 48, 49") + Video VAE FP16 gốc (không cắt token ref, chroma_subsampling=none) để giữ bàn tay, răng, môi sắc nét mà vẫn nhanh hơn Turbo 8-step thuần. Hỗ trợ --guide-first, Realism LoRA và Auto-upscale.'],
     minimax_h3_ref2va: ['MiniMax H3 Ref2VA · 20 steps + Audio', 'Khoá nhân vật, chuyển động & giọng chất lượng cao (20 steps + SageAttention). Chọn tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>).'],
     minimax_h3_character_swap: ['MiniMax H3 Character Swap · Giữ đồ vật + Audio', 'Chọn 1–9 ảnh nhân vật (<Picture 1>…) và 1 video gốc. Tự cắt/chuẩn hoá 24 fps, giữ tỷ lệ video gốc, nạp Character Swap LoRA v1.1 + DMD 8-step Turbo và giữ âm thanh gốc.'],
@@ -678,6 +701,7 @@ codecopsdVideoSize?.addEventListener('change', syncMiniMaxCommand);
 codecopsdPruning?.addEventListener('change', syncMiniMaxCommand);
 codecopsdSolAttn?.addEventListener('change', syncMiniMaxCommand);
 codecopsdKeepAudio?.addEventListener('change', syncMiniMaxCommand);
+codecopsdRemoveVideoBg?.addEventListener('change', syncMiniMaxCommand);
 codecopsdFaceFusion?.addEventListener('change', syncMiniMaxCommand);
 swapDuration?.addEventListener('change', syncSwapCommand);
 swapStart?.addEventListener('input', syncSwapCommand);
@@ -1085,6 +1109,10 @@ form.addEventListener('submit', async (event) => {
   if (isMiniMaxRef2va && images > 9) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 9 ảnh reference.');
   if (isMiniMaxRef2va && videos > 3) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 3 video reference (<Video 1>..3).');
   if (isMiniMaxRef2va && audios > 3) return showFormError('MiniMax H3 Ref2VA chỉ nhận tối đa 3 audio reference (<Audio 1>..3).');
+  if (modelPreset.value === minimaxH3CodecopsdMotionPreset) {
+    if (images < 1) return showFormError('CodecOPSD Extra Motion Transfer cần ít nhất 1 ảnh nhân vật/nền (<Picture 1>..).');
+    if (videos < 1) return showFormError('CodecOPSD Extra Motion Transfer cần ít nhất 1 video driving (<Video 1>) để tách nền RVM và lấy chuyển động.');
+  }
   if (minimaxH3CodecopsdPresets.includes(modelPreset.value) && codecopsdFaceFusion?.checked && images < 1) {
     return showFormError('Chạy FaceFusion HyperSwap 256 sau CodecOPSD cần chọn ít nhất 1 ảnh nhân vật (<Picture 1>).');
   }

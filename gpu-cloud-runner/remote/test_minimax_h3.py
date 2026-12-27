@@ -1325,6 +1325,126 @@ class MiniMaxH3CodecOPSDExtraTest(unittest.TestCase):
             )
             self.assertNotIn(str((out_dir_up / raw_mp4_up.name).resolve()), ff_up_argv)
 
+    def test_codecopsd_motion_transfer_remove_video_bg_flags_validation_and_flow(self):
+        self.assertEqual(PIPELINE.parse_rgb_color("235, 235, 235"), (235, 235, 235))
+        self.assertEqual(PIPELINE.parse_rgb_color("0,128,255"), (0, 128, 255))
+        with self.assertRaises(ValueError):
+            PIPELINE.parse_rgb_color("300,0,0")
+        with self.assertRaises(ValueError):
+            PIPELINE.parse_rgb_color("10,20")
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "minimax_h3_pipeline.py",
+                "--comfyui", "/workspace/ComfyUI",
+                "--output-dir", "/tmp/out",
+                "--task", "ref2va",
+                "--codecopsd-extra",
+                "--remove-video-bg",
+                "--drop-rate", "75",
+            ],
+        ):
+            parsed = PIPELINE.parse_args()
+        self.assertTrue(parsed.remove_video_bg)
+        self.assertEqual(parsed.video_bg_color, "235,235,235")
+        self.assertEqual(parsed.drop_rate, 75)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comfy_dir = tmp_path / "ComfyUI"
+            out_dir = tmp_path / "job" / "out"
+            img_path = tmp_path / "char.png"
+            vid_path = tmp_path / "drive.mp4"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            vid_path.write_bytes(b"mp4-bytes")
+
+            # Validation: --remove-video-bg requires --videos
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui", str(comfy_dir),
+                    "--output-dir", str(out_dir),
+                    "--task", "ref2va",
+                    "--codecopsd-extra",
+                    "--images", str(img_path),
+                    "--remove-video-bg",
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "--videos"):
+                    PIPELINE.main()
+
+            # End-to-end flow: remove_ref_video_background runs before ComfyUI and records report
+            raw_mp4 = comfy_dir / "output" / "gpu-cloud-runner" / "job" / "MINIMAX_H3_REF2VA_CODECOPSD_MOTION_TRANSFER_00001.mp4"
+            raw_mp4.parent.mkdir(parents=True, exist_ok=True)
+            raw_mp4.write_bytes(b"rendered-mp4")
+
+            def fake_rvm(src, dst, *, bg_rgb, start_seconds, duration_seconds, comfyui):
+                Path(dst).write_bytes(b"nobg-mp4")
+                return {
+                    "source": Path(src).name,
+                    "output": Path(dst).name,
+                    "frames": 360,
+                    "width": 720,
+                    "height": 1280,
+                    "bg_rgb": list(bg_rgb),
+                    "audio": True,
+                    "elapsed_seconds": 6.5,
+                    "processing_fps": 55.38,
+                }
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui", str(comfy_dir),
+                    "--output-dir", str(out_dir),
+                    "--task", "ref2va",
+                    "--codecopsd-extra",
+                    "--remove-video-bg",
+                    "--drop-rate", "75",
+                    "--keep-video-audio",
+                    "--images", str(img_path),
+                    "--videos", str(vid_path),
+                    "--width", "640",
+                    "--height", "1152",
+                    "--duration", "15",
+                    "--prompt", "Dance from <Video 1> using <Picture 1>",
+                ],
+            ), patch.object(
+                INSTALLER,
+                "install_all",
+                return_value={"precision": "int8", "sageattention": True, "cuda_info": {"vram_gib": 24.0}},
+            ), patch.object(
+                PIPELINE, "remove_ref_video_background", side_effect=fake_rvm
+            ) as mock_rvm, patch.object(
+                PIPELINE, "reserve_port", return_value=8199
+            ), patch.object(
+                PIPELINE, "start_comfyui", return_value=("proc", None)
+            ), patch.object(
+                PIPELINE, "run_api_prompt"
+            ) as mock_run_prompt, patch.object(
+                PIPELINE, "stop_comfyui"
+            ), patch.object(
+                PIPELINE, "find_outputs", return_value=[raw_mp4]
+            ):
+                PIPELINE.main()
+
+            mock_rvm.assert_called_once()
+            _, rvm_kwargs = mock_rvm.call_args
+            self.assertEqual(rvm_kwargs["bg_rgb"], (235, 235, 235))
+            api_prompt = mock_run_prompt.call_args.args[1]
+            self.assertTrue(api_prompt["60"]["inputs"]["file"].endswith("-nobg.mp4"))
+            self.assertEqual(api_prompt["8"]["inputs"]["drop_rate"], 75)
+            report = json.loads((out_dir / "run-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["preset_mode"], "codecopsd_motion_transfer")
+            self.assertTrue(report["remove_video_bg"])
+            self.assertEqual(report["video_bg_removal"][0]["frames"], 360)
+
 
 if __name__ == "__main__":
     unittest.main()
