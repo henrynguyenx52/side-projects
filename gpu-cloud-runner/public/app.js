@@ -181,7 +181,7 @@ const presetCommands = {
 presetCommands.scail2_full = presetCommands.scail2_run;
 presetCommands.scail2_run_20s = presetCommands.scail2_run;
 presetCommands.scail2_run_v53 = presetCommands.scail2_run;
-presetCommands.scail2_run_v53_fast = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --fps 24 --steps 4 --lightx2v-strength 1.0 --sol-attn --fast-fp8 --upscale-preset rtx_vsr_upscale --output-dir {output_dir}`;
+presetCommands.scail2_run_v53_fast = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --fps 24 --steps 4 --lightx2v-strength 1.0 --sol-attn --fast-fp8 --premerge-loras --upscale-preset rtx_vsr_upscale --output-dir {output_dir}`;
 presetCommands.scail2_full_install = presetCommands.scail2_install + ' --install-only';
 
 const statusMeta = {
@@ -625,7 +625,7 @@ function updatePreset() {
     scail2_run: ['SCAIL2 v4.6 · tối đa 15 giây', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Clip ngắn hơn 15s giữ nguyên thời lượng, clip dài hơn tự cắt ở 450 frame và tải MP4 về local.'],
     scail2_run_20s: ['SCAIL2 v5.2 · tối đa 20 giây', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Clip ngắn hơn 20s giữ nguyên thời lượng; decode height 928, render FP8 512×928 (6 steps, lightx2v 0.8, chunk 85/9, CRF 6; trên RTX 4090 tự bật Sage fp8++ & torch.compile, trên Ampere tự chuyển fp16 & bypass compile), rồi upscale lên 1080×1920.'],
     scail2_run_v53: ['SCAIL2 v5.3 · 2 ảnh nhân vật + Background tuỳ chọn + Context Sampling · tối đa 20 giây', 'Chọn 1–2 ảnh nhân vật (1: Toàn thân, 2: Cận cảnh khuôn mặt), 1 video driving, và tuỳ chọn thêm 1 ảnh background (scene_image). Chạy context_sampling (81/20) giữ mặt ổn định suốt clip, 512×928, 6 steps, lightx2v 0.8, CRF 6, tự bật Sage fp8++ & torch.compile trên RTX 4090.'],
-    scail2_run_v53_fast: ['SCAIL2 v5.3 Fast · 24fps + 4 steps + Sol-Attn + RTX VSR · tối đa 20 giây', 'Render 24 FPS native không nội suy RIFE (giữ nguyên độ sắc nét khung hình), kết hợp Sol-Attn sparse attention (từ CodecOPSD), FP8 Tensor Core (--fast-fp8) + NVIDIA RTX VSR 1080p, giữ DynamicVRAM & WanChunkFeedForward ổn định trên L4 24GB. Hỗ trợ 1–2 ảnh nhân vật (toàn thân + cận mặt tuỳ chọn) + 1 ảnh background tuỳ chọn (tự tách nền nhân vật qua SAM3).'],
+    scail2_run_v53_fast: ['SCAIL2 v5.3 Fast · 24fps + 4 steps + Sol-Attn + Pre-merged LoRA + RTX VSR · tối đa 20 giây', 'Render 24 FPS native không nội suy RIFE, kết hợp Sol-Attn sparse attention (tau=1.0, dense 0/1/38/39), FP8 Tensor Core (--fast-fp8), tự pre-merge 2 LoRA (DPO + LightX2V) vào checkpoint FP8 cache trên Volume để bỏ 1059 runtime patches + NVIDIA RTX VSR 1080p. Hỗ trợ 1–2 ảnh nhân vật + 1 ảnh background (tự tách nền qua SAM3).'],
     scail2_full: ['SCAIL2 v4.6 · máy khỏe', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Chạy FP16, xuất 1080×1920 trong ComfyUI và tự tải MP4 về máy.'],
     scail2_full_install: ['SCAIL2 Fast 15s · chỉ cài FP16', 'Cài ComfyUI, 5 custom nodes, SageAttention (wheel/compile) song song lúc tải 7 model FP16 bằng hf_xet/aria2c. Không cần ảnh hoặc video.'],
     scail2_install: ['SCAIL2 v4.6 installer', 'Kiểm tra disk nhanh, clone song song ComfyUI + 5 custom nodes, cài uv/SageAttention song song lúc tải toàn bộ 7 model bằng hf_xet/aria2c; không cần chọn input.'],

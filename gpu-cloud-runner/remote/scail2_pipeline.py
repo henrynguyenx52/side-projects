@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -28,6 +29,7 @@ CHUNK_FFN_NODE_ID = 19
 MODEL_SAMPLING_NODE_ID = 11
 SOURCE_FPS_NODE_ID = 32
 SAM3_TRACK_NODE_ID = 9
+DPO_LORA_NODE_ID = 23
 LIGHTX2V_LORA_NODE_ID = 29
 SCHEDULER_NODE_ID = 45
 SCENE_LOAD_TITLE = "SCENE / BACKGROUND IMAGE | scene_image"
@@ -77,6 +79,8 @@ def parse_args():
     parser.add_argument("--sol-dense-blocks", default=DEFAULT_SOL_DENSE_BLOCKS)
     parser.add_argument("--fast-fp8", action="store_true", default=False)
     parser.add_argument("--no-fast-fp8", dest="fast_fp8", action="store_false")
+    parser.add_argument("--premerge-loras", action="store_true", default=False)
+    parser.add_argument("--no-premerge-loras", dest="premerge_loras", action="store_false")
     parser.add_argument("--disable-dynamic-vram", action="store_true", default=False)
     parser.add_argument("--bypass-chunk-ffn", action="store_true", default=False)
     parser.add_argument(
@@ -940,6 +944,355 @@ def ensure_context_sampling_plugin(comfyui, workflow_path, installer):
     (plugin_dir / installer.PENDING_REQUIREMENTS).unlink(missing_ok=True)
 
 
+def workflow_lora_specs(workflow_or_path, lightx2v_strength=None):
+    """Return active [(node_id, lora_name, strength), ...] from LoraLoaderModelOnly nodes."""
+    if isinstance(workflow_or_path, (str, Path)):
+        with Path(workflow_or_path).open(encoding="utf-8") as handle:
+            workflow = json.load(handle)
+    else:
+        workflow = workflow_or_path
+    lora_nodes = [
+        node
+        for node in workflow.get("nodes", [])
+        if node.get("type") == "LoraLoaderModelOnly" and node.get("mode", 0) != 4
+    ]
+    lora_nodes.sort(key=lambda n: (int(n.get("order", 0)), int(n.get("id", 0))))
+    specs = []
+    for node in lora_nodes:
+        values = node.get("widgets_values")
+        if not isinstance(values, list) or len(values) < 2:
+            continue
+        lora_name = str(values[0])
+        strength = float(values[1])
+        if node.get("id") == LIGHTX2V_LORA_NODE_ID and lightx2v_strength is not None:
+            strength = float(lightx2v_strength)
+        if abs(strength) < 1e-8:
+            continue
+        specs.append((int(node["id"]), lora_name, strength))
+    return specs
+
+
+def _format_strength_tag(strength):
+    text = f"{float(strength):.4f}".rstrip("0").rstrip(".")
+    return text.replace("-", "m").replace(".", "p")
+
+
+def build_merged_model_filename(base_path, lora_entries):
+    """Build deterministic cache filename from base checkpoint and ordered (lora_path, strength) pairs."""
+    base_resolved = Path(base_path).resolve()
+    base_size = base_resolved.stat().st_size
+    payload = {
+        "v": 1,
+        "base": [Path(base_path).name, base_size],
+        "loras": [
+            [Path(lora_path).name, Path(lora_path).resolve().stat().st_size, round(float(strength), 6)]
+            for lora_path, strength in lora_entries
+        ],
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+    tag_parts = []
+    for lora_path, strength in lora_entries:
+        lower = Path(lora_path).name.lower()
+        prefix = "dpo" if "dpo" in lower else ("ltx" if "lightx2v" in lower else "lora")
+        tag_parts.append(f"{prefix}{_format_strength_tag(strength)}")
+    tag = "_".join(tag_parts) or "merged"
+    return f"{Path(base_path).stem}__premerged_{tag}_{digest}.safetensors"
+
+
+def resolve_merged_model_paths(comfyui, base_path, lora_entries, *, cache_dir=None):
+    """Resolve persistent storage path and ComfyUI diffusion_models symlink path for a merged FP8 checkpoint."""
+    filename = build_merged_model_filename(base_path, lora_entries)
+    comfy_dest = Path(comfyui) / "models" / "diffusion_models" / filename
+    if cache_dir is not None and str(cache_dir).strip():
+        storage_path = Path(cache_dir) / "diffusion_models" / "merged" / filename
+    else:
+        storage_path = comfy_dest
+    min_valid_size = max(1, int(Path(base_path).resolve().stat().st_size * 0.85))
+    cache_hit = storage_path.is_file() and storage_path.stat().st_size >= min_valid_size
+    return storage_path, comfy_dest, cache_hit
+
+
+def parse_lora_target_map(lora_keys, base_keys):
+    """Map LoRA tensor keys onto base model tensor keys; raises on unknown or unmatched keys."""
+    base_set = set(base_keys)
+    lora_pairs = {}
+    alphas = {}
+    diffs = []
+
+    for key in lora_keys:
+        stripped = key[len("diffusion_model."):] if key.startswith("diffusion_model.") else key
+        if stripped.endswith(".lora_down.weight"):
+            stem = stripped[:-len(".lora_down.weight")]
+            target = f"{stem}.weight"
+            lora_pairs.setdefault(target, {})["down"] = key
+        elif stripped.endswith(".lora_up.weight"):
+            stem = stripped[:-len(".lora_up.weight")]
+            target = f"{stem}.weight"
+            lora_pairs.setdefault(target, {})["up"] = key
+        elif stripped.endswith(".alpha"):
+            stem = stripped[:-len(".alpha")]
+            target = f"{stem}.weight"
+            alphas[target] = key
+        elif stripped.endswith(".diff_b"):
+            stem = stripped[:-len(".diff_b")]
+            target = f"{stem}.bias"
+            diffs.append((target, key))
+        elif stripped.endswith(".diff"):
+            stem = stripped[:-len(".diff")]
+            target = f"{stem}.weight" if f"{stem}.weight" in base_set else stem
+            diffs.append((target, key))
+        else:
+            raise RuntimeError(f"Key LoRA chưa được hỗ trợ khi pre-merge: {key}")
+
+    actions = {}
+    for target, pair in lora_pairs.items():
+        if target not in base_set:
+            raise RuntimeError(f"LoRA target không tồn tại trong checkpoint gốc: {target}")
+        if "down" not in pair or "up" not in pair:
+            raise RuntimeError(f"Thiếu cặp lora_down/lora_up cho {target}: {pair}")
+        actions.setdefault(target, []).append(("lora", pair["up"], pair["down"], alphas.get(target)))
+
+    for target, key in diffs:
+        if target not in base_set:
+            raise RuntimeError(f"LoRA diff target không tồn tại trong checkpoint gốc: {target}")
+        actions.setdefault(target, []).append(("diff", key))
+
+    return actions
+
+
+def merge_fp8_scaled_checkpoint(base_path, lora_entries, output_path):
+    """Merge BF16/FP16 LoRAs (lora_up/down + diff + diff_b) into a scaled FP8 safetensors checkpoint."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    base_path = Path(base_path).resolve()
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    fp8_dtype = torch.float8_e4m3fn
+    fp8_max = float(torch.finfo(fp8_dtype).max)
+
+    started = time.monotonic()
+    with safe_open(str(base_path), framework="pt", device="cpu") as base_handle:
+        base_metadata = base_handle.metadata() or {"format": "pt"}
+        base_keys = list(base_handle.keys())
+        base_key_set = set(base_keys)
+
+        lora_handles = []
+        target_ops = {}
+        try:
+            for lora_path, strength in lora_entries:
+                handle = safe_open(str(Path(lora_path).resolve()), framework="pt", device="cpu")
+                lora_handles.append(handle)
+                mapped = parse_lora_target_map(list(handle.keys()), base_key_set)
+                for target, ops in mapped.items():
+                    for op in ops:
+                        target_ops.setdefault(target, []).append((handle, float(strength), op))
+
+            merged_tensors = {}
+            fp8_scale_keys_handled = set()
+            merged_fp8_count = 0
+            merged_other_count = 0
+
+            with torch.no_grad():
+                for key in base_keys:
+                    if key in fp8_scale_keys_handled:
+                        continue
+                    ops = target_ops.get(key)
+                    if not ops:
+                        merged_tensors[key] = base_handle.get_tensor(key)
+                        continue
+
+                    base_tensor = base_handle.get_tensor(key)
+                    orig_dtype = base_tensor.dtype
+                    scale_key = f"{key[:-len('.weight')]}.scale_weight" if key.endswith(".weight") else None
+                    is_scaled_fp8 = bool(
+                        orig_dtype == fp8_dtype and scale_key and scale_key in base_key_set
+                    )
+
+                    if is_scaled_fp8:
+                        base_scale = base_handle.get_tensor(scale_key).to(device=device, dtype=torch.float32)
+                        acc = base_tensor.to(device=device, dtype=torch.float32) * base_scale
+                    else:
+                        acc = base_tensor.to(device=device, dtype=torch.float32)
+
+                    for handle, strength, op in ops:
+                        kind = op[0]
+                        if kind == "lora":
+                            _, up_key, down_key, alpha_key = op
+                            up = handle.get_tensor(up_key).to(device=device, dtype=torch.float32)
+                            down = handle.get_tensor(down_key).to(device=device, dtype=torch.float32)
+                            rank = int(down.shape[0])
+                            alpha = (
+                                float(handle.get_tensor(alpha_key).item())
+                                if alpha_key is not None
+                                else float(rank)
+                            )
+                            scale = strength * (alpha / max(1, rank))
+                            if up.ndim == 2 and down.ndim == 2:
+                                delta = torch.matmul(up, down)
+                            else:
+                                delta = torch.matmul(up.flatten(1), down.flatten(1)).reshape(acc.shape)
+                            if delta.shape != acc.shape:
+                                raise RuntimeError(
+                                    f"Shape LoRA không khớp cho {key}: delta={tuple(delta.shape)} vs base={tuple(acc.shape)}"
+                                )
+                            acc.add_(delta, alpha=scale)
+                            del up, down, delta
+                        else:
+                            _, diff_key = op
+                            diff = handle.get_tensor(diff_key).to(device=device, dtype=torch.float32)
+                            if diff.shape != acc.shape:
+                                raise RuntimeError(
+                                    f"Shape diff không khớp cho {key}: diff={tuple(diff.shape)} vs base={tuple(acc.shape)}"
+                                )
+                            acc.add_(diff, alpha=strength)
+                            del diff
+
+                    if is_scaled_fp8:
+                        max_abs = acc.abs().amax().clamp(min=1e-12)
+                        new_scale = (max_abs / fp8_max).to(torch.float32)
+                        new_fp8 = (acc / new_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+                        merged_tensors[key] = new_fp8.cpu()
+                        merged_tensors[scale_key] = new_scale.reshape(()).cpu()
+                        fp8_scale_keys_handled.add(scale_key)
+                        merged_fp8_count += 1
+                        del max_abs, new_scale, new_fp8
+                    else:
+                        merged_tensors[key] = acc.to(dtype=orig_dtype).cpu()
+                        merged_other_count += 1
+                    del acc, base_tensor
+        finally:
+            for handle in lora_handles:
+                close_fn = getattr(handle, "__exit__", None)
+                if callable(close_fn):
+                    close_fn(None, None, None)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    tmp_path = output_path.with_name(f"{output_path.name}.tmp.{os.getpid()}")
+    try:
+        save_file(merged_tensors, str(tmp_path), metadata=base_metadata)
+        tmp_path.replace(output_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    elapsed = time.monotonic() - started
+    print(
+        f"Pre-merge FP8 hoàn tất sau {elapsed:.1f}s ({merged_fp8_count} FP8 layers, "
+        f"{merged_other_count} bias/norm/other tensors) → {output_path.name}",
+        flush=True,
+    )
+    return output_path
+
+
+def _ensure_symlink(link_path, target_path):
+    link_path = Path(link_path)
+    target_path = Path(target_path)
+    if link_path == target_path:
+        return
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        try:
+            if link_path.resolve() == target_path.resolve():
+                return
+        except OSError:
+            pass
+        link_path.unlink()
+    elif link_path.exists():
+        return
+    link_path.symlink_to(target_path)
+
+
+def prepare_premerged_model(
+    comfyui,
+    workflow_path,
+    installer,
+    *,
+    lightx2v_strength=None,
+    timings=None,
+    cache_dir=None,
+):
+    """Create or reuse a cached FP8 checkpoint with active workflow LoRAs baked in."""
+    lora_specs = workflow_lora_specs(workflow_path, lightx2v_strength=lightx2v_strength)
+    if not lora_specs:
+        return None, []
+
+    base_path = Path(comfyui) / "models" / "diffusion_models" / LOW_MEMORY_MODEL
+    if not base_path.is_file():
+        print(f"Không tìm thấy base model {base_path}; bỏ qua pre-merge LoRA", flush=True)
+        return None, []
+
+    lora_entries = []
+    lora_node_ids = []
+    for node_id, lora_name, strength in lora_specs:
+        lora_path = Path(comfyui) / "models" / "loras" / lora_name
+        if not lora_path.is_file():
+            print(f"Không tìm thấy LoRA {lora_path}; bỏ qua pre-merge LoRA", flush=True)
+            return None, []
+        lora_entries.append((lora_path, strength))
+        lora_node_ids.append(node_id)
+
+    active_cache = cache_dir
+    if active_cache is None and hasattr(installer, "resolve_model_cache_dir"):
+        active_cache = installer.resolve_model_cache_dir()
+    storage_path, comfy_dest, cache_hit = resolve_merged_model_paths(
+        comfyui, base_path, lora_entries, cache_dir=active_cache
+    )
+
+    if cache_hit:
+        _ensure_symlink(comfy_dest, storage_path)
+        print(f"Dùng lại checkpoint FP8 đã pre-merge từ cache: {storage_path.name}", flush=True)
+        return comfy_dest.name, lora_node_ids
+
+    storage_path.parent.mkdir(parents=True, exist_ok=True)
+    needed_bytes = base_path.resolve().stat().st_size + 2 * 2**30
+    free_bytes = shutil.disk_usage(storage_path.parent).free
+    if free_bytes < needed_bytes:
+        print(
+            f"Không đủ dung lượng trống tại {storage_path.parent} "
+            f"(còn {free_bytes / 2**30:.1f} GiB, cần {needed_bytes / 2**30:.1f} GiB); "
+            "bỏ qua pre-merge và dùng LoRA runtime",
+            flush=True,
+        )
+        return None, []
+
+    try:
+        lora_summary = ", ".join(f"{p.name}@{s:g}" for p, s in lora_entries)
+        print(f"Đang pre-merge LoRA vào FP8 checkpoint (chỉ chạy 1 lần, lưu cache): {lora_summary}", flush=True)
+        if timings is not None and hasattr(installer, "record_stage"):
+            with installer.record_stage(timings, "premerge_loras"):
+                merge_fp8_scaled_checkpoint(base_path, lora_entries, storage_path)
+        else:
+            merge_fp8_scaled_checkpoint(base_path, lora_entries, storage_path)
+        _ensure_symlink(comfy_dest, storage_path)
+        return comfy_dest.name, lora_node_ids
+    except Exception as error:
+        print(f"Pre-merge LoRA thất bại ({error}); fallback sang LoRA runtime", flush=True)
+        storage_path.unlink(missing_ok=True)
+        return None, []
+
+
+def configure_premerged_model(workflow, merged_model_name=None, merged_lora_node_ids=None):
+    """Switch DiffusionModelLoaderKJ to the pre-merged checkpoint and bypass baked LoRA nodes."""
+    if not merged_model_name:
+        return
+    model_node = find_node(workflow, MODEL_NODE_ID, "DiffusionModelLoaderKJ")
+    model_values = model_node.get("widgets_values")
+    if not isinstance(model_values, list) or not model_values:
+        raise RuntimeError("Node DiffusionModelLoaderKJ không có widgets_values hợp lệ")
+    model_values[0] = merged_model_name
+    model_node["title"] = f"SCAIL2 FP8 PRE-MERGED | 0 LoRA patches"
+
+    target_ids = set(merged_lora_node_ids or ())
+    for node in workflow.get("nodes", []):
+        if node.get("type") == "LoraLoaderModelOnly" and (
+            not target_ids or node.get("id") in target_ids
+        ):
+            bypass_passthrough_node(workflow, node, input_name="model")
+
+
 def patch_workflow(
     source,
     destination,
@@ -959,6 +1312,8 @@ def patch_workflow(
     sol_dense_blocks=DEFAULT_SOL_DENSE_BLOCKS,
     bypass_chunk_ffn=False,
     disable_dynamic_vram=None,
+    merged_model_name=None,
+    merged_lora_node_ids=None,
 ):
     with source.open(encoding="utf-8") as handle:
         workflow = json.load(handle)
@@ -1022,6 +1377,11 @@ def patch_workflow(
         model_values[4] = detect_sage_attention_mode()
 
     configure_chunk_ffn(workflow, bypass=bypass_chunk_ffn)
+    configure_premerged_model(
+        workflow,
+        merged_model_name=merged_model_name,
+        merged_lora_node_ids=merged_lora_node_ids,
+    )
     configure_torch_compile(workflow, enable=torch_compile, disable_dynamic_vram=disable_dynamic_vram)
     configure_sol_attn(
         workflow,
@@ -1592,6 +1952,17 @@ def main():
         print(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ WanChunkFeedForward để tránh OOM", flush=True)
         use_bypass_chunk_ffn = False
 
+    merged_model_name = None
+    merged_lora_node_ids = []
+    if args.premerge_loras:
+        merged_model_name, merged_lora_node_ids = prepare_premerged_model(
+            comfyui,
+            workflow,
+            installer,
+            lightx2v_strength=args.lightx2v_strength,
+            timings=timings,
+        )
+
     port = reserve_port(args.port)
     comfy_log = output_dir / "comfyui.log"
     process = None
@@ -1629,6 +2000,8 @@ def main():
             sol_dense_blocks=args.sol_dense_blocks,
             bypass_chunk_ffn=use_bypass_chunk_ffn,
             disable_dynamic_vram=use_disable_dynamic_vram,
+            merged_model_name=merged_model_name,
+            merged_lora_node_ids=merged_lora_node_ids,
         )
         print(
             f"Workflow đã patch ({target_frames} frame @ {render_fps} FPS"
@@ -1636,6 +2009,7 @@ def main():
             f"{f', lightx2v={args.lightx2v_strength:g}' if args.lightx2v_strength is not None else ''}"
             f"{f', sol-attn(tau={args.sol_tau:g})' if use_sol_attn else ''}"
             f"{', fast-fp8' if use_fast_fp8 else ''}"
+            f"{', premerged-loras' if merged_model_name else ''}"
             f"{', no-dynamic-vram' if use_disable_dynamic_vram else ''}"
             f"{', no-chunk-ffn' if use_bypass_chunk_ffn else ''}): "
             f"model node {MODEL_NODE_ID}, image node {IMAGE_NODE_ID}, video node {VIDEO_NODE_ID}, output node {OUTPUT_NODE_ID}",
@@ -1691,6 +2065,8 @@ def main():
             "sol_tau": args.sol_tau if use_sol_attn else None,
             "sol_dense_blocks": args.sol_dense_blocks if use_sol_attn else None,
             "fast_fp8": use_fast_fp8,
+            "premerge_loras": bool(merged_model_name),
+            "merged_model": merged_model_name,
             "disable_dynamic_vram": use_disable_dynamic_vram,
             "bypass_chunk_ffn": use_bypass_chunk_ffn,
             "scene_sam_builder": bool(scene_image is not None),

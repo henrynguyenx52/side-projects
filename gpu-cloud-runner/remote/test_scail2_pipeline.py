@@ -848,6 +848,116 @@ class Scail2PipelineTest(unittest.TestCase):
             no_sol_sampling_link = next(link for link in no_sol["links"] if link[0] == no_sol_sampling_link_id)
             self.assertEqual(no_sol_sampling_link[1], 29)
 
+    def test_premerge_loras_mapping_caching_fallback_and_workflow_bypass(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--premerge-loras",
+        ]):
+            self.assertTrue(PIPELINE.parse_args().premerge_loras)
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--premerge-loras", "--no-premerge-loras",
+        ]):
+            self.assertFalse(PIPELINE.parse_args().premerge_loras)
+
+        v53_source = WORKFLOW.with_name("SCAIL2_V53_4090_20S.json")
+        specs = PIPELINE.workflow_lora_specs(v53_source, lightx2v_strength=1.0)
+        self.assertEqual(
+            specs,
+            [
+                (23, "wan2.1_SCAIL_2_DPO_lora_bf16.safetensors", 1.0),
+                (29, "lightx2v_I2V_14B_480p_cfg_step_distill_rank256_bf16.safetensors", 1.0),
+            ],
+        )
+
+        # Verify key mapping covers lora_up/down, alpha, diff_b, diff->weight, and diff->modulation
+        base_keys = [
+            "blocks.0.cross_attn.k.scale_weight",
+            "blocks.0.cross_attn.k.weight",
+            "blocks.0.cross_attn.k.bias",
+            "blocks.0.cross_attn.norm_k.weight",
+            "blocks.0.modulation",
+            "scaled_fp8",
+        ]
+        lora_keys = [
+            "diffusion_model.blocks.0.cross_attn.k.lora_down.weight",
+            "diffusion_model.blocks.0.cross_attn.k.lora_up.weight",
+            "diffusion_model.blocks.0.cross_attn.k.diff_b",
+            "diffusion_model.blocks.0.cross_attn.norm_k.diff",
+            "diffusion_model.blocks.0.modulation.diff",
+        ]
+        mapped = PIPELINE.parse_lora_target_map(lora_keys, base_keys)
+        self.assertEqual(
+            mapped["blocks.0.cross_attn.k.weight"],
+            [("lora", "diffusion_model.blocks.0.cross_attn.k.lora_up.weight", "diffusion_model.blocks.0.cross_attn.k.lora_down.weight", None)],
+        )
+        self.assertEqual(mapped["blocks.0.cross_attn.k.bias"], [("diff", "diffusion_model.blocks.0.cross_attn.k.diff_b")])
+        self.assertEqual(mapped["blocks.0.cross_attn.norm_k.weight"], [("diff", "diffusion_model.blocks.0.cross_attn.norm_k.diff")])
+        self.assertEqual(mapped["blocks.0.modulation"], [("diff", "diffusion_model.blocks.0.modulation.diff")])
+        with self.assertRaises(RuntimeError):
+            PIPELINE.parse_lora_target_map(["diffusion_model.unknown.foo"], base_keys)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            volume = root / "volume"
+            (comfy / "models" / "diffusion_models").mkdir(parents=True)
+            (comfy / "models" / "loras").mkdir(parents=True)
+            base_file = comfy / "models" / "diffusion_models" / PIPELINE.LOW_MEMORY_MODEL
+            base_file.write_bytes(b"B" * 2048)
+            dpo_file = comfy / "models" / "loras" / "wan2.1_SCAIL_2_DPO_lora_bf16.safetensors"
+            ltx_file = comfy / "models" / "loras" / "lightx2v_I2V_14B_480p_cfg_step_distill_rank256_bf16.safetensors"
+            dpo_file.write_bytes(b"D" * 512)
+            ltx_file.write_bytes(b"L" * 1024)
+
+            installer_stub = type("Inst", (), {"resolve_model_cache_dir": staticmethod(lambda: volume)})()
+
+            # First run calls merge_fp8_scaled_checkpoint and symlinks into ComfyUI/models/diffusion_models
+            def fake_merge(_base, _entries, out_path):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"M" * 2048)
+                return out_path
+
+            with patch.object(PIPELINE, "merge_fp8_scaled_checkpoint", side_effect=fake_merge) as merge_mock:
+                merged_name, merged_ids = PIPELINE.prepare_premerged_model(
+                    comfy, v53_source, installer_stub, lightx2v_strength=1.0
+                )
+            self.assertEqual(merge_mock.call_count, 1)
+            self.assertEqual(merged_ids, [23, 29])
+            self.assertIn("__premerged_dpo1_ltx1_", merged_name)
+            comfy_link = comfy / "models" / "diffusion_models" / merged_name
+            self.assertTrue(comfy_link.is_symlink())
+            self.assertEqual(comfy_link.resolve(), (volume / "diffusion_models" / "merged" / merged_name).resolve())
+
+            # Second run reuses cached file without calling merge_fp8_scaled_checkpoint
+            with patch.object(PIPELINE, "merge_fp8_scaled_checkpoint", side_effect=AssertionError("should hit cache")):
+                cached_name, cached_ids = PIPELINE.prepare_premerged_model(
+                    comfy, v53_source, installer_stub, lightx2v_strength=1.0
+                )
+            self.assertEqual(cached_name, merged_name)
+            self.assertEqual(cached_ids, [23, 29])
+
+            # Workflow patching with merged model bypasses nodes 23 & 29 and wires 19 -> 54 -> Sol-Attn -> 11
+            out_merged = root / "v53_premerged.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    v53_source, out_merged, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=360,
+                    face_image_name="face.png", scene_image_name=None,
+                    fps=24, steps=4, lightx2v_strength=1.0,
+                    sol_attn=True, merged_model_name=merged_name, merged_lora_node_ids=merged_ids,
+                )
+            graph = json.loads(out_merged.read_text(encoding="utf-8"))
+            nodes = {node["id"]: node for node in graph["nodes"]}
+            self.assertEqual(nodes[16]["widgets_values"][0], merged_name)
+            self.assertEqual(nodes[23]["mode"], 4)
+            self.assertEqual(nodes[29]["mode"], 4)
+            compile_in_link_id = next(item for item in nodes[54]["inputs"] if item["name"] == "model")["link"]
+            compile_in_link = next(link for link in graph["links"] if link[0] == compile_in_link_id)
+            self.assertEqual(compile_in_link[1], 19)
+
 
 if __name__ == "__main__":
     unittest.main()
