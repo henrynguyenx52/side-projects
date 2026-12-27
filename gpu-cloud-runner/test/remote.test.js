@@ -48,10 +48,10 @@ test('background removal uses picture order even when filenames repeat', () => {
 });
 
 test('expandCommand expands supported placeholders only', () => {
-  const result = expandCommand('run {runner} --workflow {workflow} --in {input_dir} --images {images} --x {unknown}', {
-    inputDir: '/tmp/in', outputDir: '/tmp/out', images: ['/tmp/in/a.png'], videos: [], prompt: '', runner: '/tmp/run.py', workflow: '/tmp/flow.json',
+  const result = expandCommand('run {runner} --workflow {workflow} --in {input_dir} --images {images} --scene-image {scene_image} --x {unknown}', {
+    inputDir: '/tmp/in', outputDir: '/tmp/out', images: ['/tmp/in/a.png'], sceneImage: '/tmp/in/bg.jpg', videos: [], prompt: '', runner: '/tmp/run.py', workflow: '/tmp/flow.json',
   });
-  assert.equal(result, "run '/tmp/run.py' --workflow '/tmp/flow.json' --in '/tmp/in' --images '/tmp/in/a.png' --x {unknown}");
+  assert.equal(result, "run '/tmp/run.py' --workflow '/tmp/flow.json' --in '/tmp/in' --images '/tmp/in/a.png' --scene-image '/tmp/in/bg.jpg' --x {unknown}");
 });
 
 test('expandCommand handles MiniMax H3 FL2VA with empty images and prompt', () => {

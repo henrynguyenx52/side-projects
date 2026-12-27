@@ -19,16 +19,20 @@ const outputList = document.querySelector('#output-list');
 const outputCount = document.querySelector('#output-count');
 const runButton = form.querySelector('.run-button');
 const imageInput = form.elements.images;
+const sceneImageInput = form.elements.sceneImage;
 const videoInput = form.elements.videos;
 const audioInput = form.elements.audios;
 const imageZone = imageInput.closest('.dropzone');
+const sceneZone = sceneImageInput.closest('.dropzone');
 const videoZone = videoInput.closest('.dropzone');
 const audioZone = audioInput.closest('.dropzone');
 const selectedImages = [];
+const selectedSceneImages = [];
 const selectedVideos = [];
 const selectedAudios = [];
 const referencePickers = [
   { input: imageInput, zone: imageZone, files: selectedImages, extensions: /\.(png|jpe?g|webp|gif|bmp|avif)$/i },
+  { input: sceneImageInput, zone: sceneZone, files: selectedSceneImages, extensions: /\.(png|jpe?g|webp|gif|bmp|avif)$/i },
   { input: videoInput, zone: videoZone, files: selectedVideos, extensions: /\.(mp4|m4v|mov|webm|mkv|avi|mpe?g|wmv|flv|ogv|3gp|mxf|m2ts|ts)$/i },
   { input: audioInput, zone: audioZone, files: selectedAudios, extensions: /\.(wav|wave|mp3|m4a|aac|flac|ogg|oga|opus|aif[fc]?|wma|webm|amr)$/i },
 ];
@@ -36,6 +40,14 @@ const imagePreviewUrls = new WeakMap();
 const imagesToCutOut = new WeakSet();
 const commandField = document.querySelector('#model-command-field');
 const commandTokens = form.querySelector('.tokens');
+const scail2Options = document.querySelector('#scail2-options');
+const scail2UpscalePreset = document.querySelector('#scail2-upscale-preset');
+const scail2UpscaleEdgeWrap = document.querySelector('#scail2-upscale-edge-wrap');
+const scail2UpscaleShortEdge = document.querySelector('#scail2-upscale-short-edge');
+const scail2RtxVsrWrap = document.querySelector('#scail2-rtx-vsr-wrap');
+const scail2RtxVsrQuality = document.querySelector('#scail2-rtx-vsr-quality');
+const scail2RtxVsrSize = document.querySelector('#scail2-rtx-vsr-size');
+const scail2RtxVsrSharpen = document.querySelector('#scail2-rtx-vsr-sharpen');
 const minimaxOptions = document.querySelector('#minimax-options');
 const minimaxSkipSetup = form.elements.skipSetup;
 const minimaxSkipSetupWrap = document.querySelector('#minimax-skip-setup-wrap');
@@ -111,6 +123,9 @@ const h3FaceColorAlignment = document.querySelector('#h3-face-color-alignment');
 const h3FacePasteRegion = document.querySelector('#h3-face-paste-region');
 const h3FaceBlend = document.querySelector('#h3-face-blend');
 const h3FaceDtype = document.querySelector('#h3-face-dtype');
+const scail2V53Presets = ['scail2_run_v53', 'scail2_run_v53_fast'];
+const scail2UpscalePresets = ['scail2_run', 'scail2_run_20s', ...scail2V53Presets];
+const scail2RunPresets = [...scail2UpscalePresets, 'scail2_full'];
 const minimaxH3Fl2vaPresets = ['minimax_h3_fl2va', 'minimax_h3_fl2va_turbo'];
 const minimaxH3Ref2vaPresets = [
   'minimax_h3_ref2va',
@@ -166,6 +181,7 @@ const presetCommands = {
 presetCommands.scail2_full = presetCommands.scail2_run;
 presetCommands.scail2_run_20s = presetCommands.scail2_run;
 presetCommands.scail2_run_v53 = presetCommands.scail2_run;
+presetCommands.scail2_run_v53_fast = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --workflow {workflow} --image {images} --video {videos} --fps 24 --steps 4 --lightx2v-strength 1.0 --sol-attn --fast-fp8 --upscale-preset rtx_vsr_upscale --output-dir {output_dir}`;
 presetCommands.scail2_full_install = presetCommands.scail2_install + ' --install-only';
 
 const statusMeta = {
@@ -173,6 +189,49 @@ const statusMeta = {
   queued: ['Đang xếp hàng', 5], connecting: ['Đang kết nối', 12], preparing: ['Kiểm tra GPU', 20], uploading: ['Đang upload', 30],
   running: ['Model đang chạy', 55], cleaning: ['Đang xoá watermark AIGC', 65], downloading: ['Đang tải kết quả', 85], cancelling: ['Đang hủy job', 0], completed: ['Hoàn tất', 100], failed: ['Thất bại', 100],
 };
+
+function syncScail2Command() {
+  if (!scail2RunPresets.includes(modelPreset.value)) return;
+  let cmd = form.elements.command.value;
+  cmd = cmd.replace(/\s+--scene-image\s+\S+/g, '');
+  if (selectedSceneImages.length > 0) {
+    cmd = cmd.replace('--output-dir', '--scene-image {scene_image} --output-dir');
+  }
+  if (scail2UpscalePresets.includes(modelPreset.value)) {
+    cmd = cmd.replace(/\s+--upscale-preset\s+\S+/g, '');
+    cmd = cmd.replace(/\s+--upscale-short-edge\s+\S+/g, '');
+    cmd = cmd.replace(/\s+--upscale-rtx-quality\s+\S+/g, '');
+    cmd = cmd.replace(/\s+--upscale-rtx-size\s+\S+/g, '');
+    cmd = cmd.replace(/\s+--upscale-rtx-sharpen/g, '');
+    const upscalePreset = scail2UpscalePreset?.value || 'lanczos';
+    const isAutoRelayvsr = relayvsrPresets.includes(upscalePreset);
+    const isAutoRtxVsr = upscalePreset === rtxVsrPreset;
+    scail2UpscaleEdgeWrap?.classList.toggle('hidden', !isAutoRelayvsr);
+    scail2RtxVsrWrap?.classList.toggle('hidden', !isAutoRtxVsr);
+    if (upscalePreset !== 'lanczos') {
+      cmd = cmd.replace('--output-dir', `--upscale-preset ${upscalePreset} --output-dir`);
+      if (isAutoRelayvsr) {
+        const upscaleEdge = scail2UpscaleShortEdge?.value || '0';
+        if (upscaleEdge !== '0') {
+          cmd = cmd.replace('--output-dir', `--upscale-short-edge ${upscaleEdge} --output-dir`);
+        }
+      } else if (isAutoRtxVsr) {
+        const quality = scail2RtxVsrQuality?.value || 'ultra';
+        const size = scail2RtxVsrSize?.value || 'short-edge';
+        if (quality !== 'ultra') {
+          cmd = cmd.replace('--output-dir', `--upscale-rtx-quality ${quality} --output-dir`);
+        }
+        if (size !== 'short-edge') {
+          cmd = cmd.replace('--output-dir', `--upscale-rtx-size ${size} --output-dir`);
+        }
+        if (scail2RtxVsrSharpen?.value === 'light') {
+          cmd = cmd.replace('--output-dir', '--upscale-rtx-sharpen --output-dir');
+        }
+      }
+    }
+  }
+  form.elements.command.value = cmd;
+}
 
 function syncMiniMaxResolution(resolution) {
   const field = form.elements.command;
@@ -457,6 +516,15 @@ function updatePreset() {
   minimaxSkipSetup.checked = false;
   minimaxSkipSetup.disabled = !(isMiniMaxRun || isMiniMaxSwap);
   minimaxSkipSetupWrap.classList.toggle('hidden', minimaxSkipSetup.disabled);
+  const isScail2UpscaleRun = scail2UpscalePresets.includes(preset);
+  const isScail2Run = scail2RunPresets.includes(preset);
+  scail2Options?.classList.toggle('hidden', !isScail2UpscaleRun);
+  if (scail2UpscalePreset && isScail2UpscaleRun) {
+    scail2UpscalePreset.value = preset === 'scail2_run_v53_fast' ? rtxVsrPreset : 'lanczos';
+  }
+  sceneImageInput.disabled = !isScail2Run;
+  sceneZone.classList.toggle('hidden', !isScail2Run);
+  if (isScail2Run) syncScail2Command();
   minimaxOptions.classList.toggle('hidden', !isMiniMaxRun);
   minimaxStartWrap?.classList.toggle('hidden', !isMiniMaxRef2va);
   minimaxRef2vaModelWrap?.classList.toggle('hidden', !isMiniMaxRef2va);
@@ -489,7 +557,7 @@ function updatePreset() {
   if (isH3FaceRefinePlus) syncH3FaceRefinePlusCommand();
   faceFusionOptions?.classList.toggle('hidden', !isFaceFusion);
   if (isFaceFusion) syncFaceFusionCommand();
-  const isScail2V53 = preset === 'scail2_run_v53';
+  const isScail2V53 = scail2V53Presets.includes(preset);
   imageInput.disabled = hideImageZone;
   imageZone.classList.toggle('hidden', hideImageZone);
   imageZone.querySelector('strong').textContent = isFaceFusion
@@ -554,10 +622,11 @@ function updatePreset() {
   const note = document.querySelector('#preset-note');
   note.classList.toggle('hidden', preset === 'custom');
   const notes = {
-    scail2_run: ['SCAIL2 v4.6 · tối đa 15 giây', 'Chọn đúng 1 ảnh và 1 video. Clip ngắn hơn 15s giữ nguyên thời lượng, clip dài hơn tự cắt ở 450 frame và tải MP4 về local.'],
-    scail2_run_20s: ['SCAIL2 v5.2 · tối đa 20 giây', 'Chọn đúng 1 ảnh và 1 video. Clip ngắn hơn 20s giữ nguyên thời lượng; decode height 928, render FP8 512×928 (6 steps, lightx2v 0.8, chunk 85/9, CRF 6; trên RTX 4090 tự bật Sage fp8++ & torch.compile, trên Ampere tự chuyển fp16 & bypass compile), rồi upscale lên 1080×1920.'],
-    scail2_run_v53: ['SCAIL2 v5.3 · 2 ảnh tham chiếu + Context Sampling · tối đa 20 giây', 'Chọn 2 ảnh theo thứ tự (1: Toàn thân, 2: Cận cảnh khuôn mặt cùng người/ánh sáng) và 1 video (chỉ chọn 1 ảnh sẽ tự bypass cận mặt). Chạy context_sampling (81/20) giữ mặt ổn định suốt clip, 512×928, 6 steps, lightx2v 0.8, CRF 6, tự bật Sage fp8++ & torch.compile trên RTX 4090.'],
-    scail2_full: ['SCAIL2 v4.6 · máy khỏe', 'Chọn đúng 1 ảnh và 1 video. Chạy FP16, xuất 1080×1920 trong ComfyUI và tự tải MP4 về máy.'],
+    scail2_run: ['SCAIL2 v4.6 · tối đa 15 giây', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Clip ngắn hơn 15s giữ nguyên thời lượng, clip dài hơn tự cắt ở 450 frame và tải MP4 về local.'],
+    scail2_run_20s: ['SCAIL2 v5.2 · tối đa 20 giây', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Clip ngắn hơn 20s giữ nguyên thời lượng; decode height 928, render FP8 512×928 (6 steps, lightx2v 0.8, chunk 85/9, CRF 6; trên RTX 4090 tự bật Sage fp8++ & torch.compile, trên Ampere tự chuyển fp16 & bypass compile), rồi upscale lên 1080×1920.'],
+    scail2_run_v53: ['SCAIL2 v5.3 · 2 ảnh nhân vật + Background tuỳ chọn + Context Sampling · tối đa 20 giây', 'Chọn 1–2 ảnh nhân vật (1: Toàn thân, 2: Cận cảnh khuôn mặt), 1 video driving, và tuỳ chọn thêm 1 ảnh background (scene_image). Chạy context_sampling (81/20) giữ mặt ổn định suốt clip, 512×928, 6 steps, lightx2v 0.8, CRF 6, tự bật Sage fp8++ & torch.compile trên RTX 4090.'],
+    scail2_run_v53_fast: ['SCAIL2 v5.3 Fast · 24fps + 4 steps + Sol-Attn + RTX VSR · tối đa 20 giây', 'Render 24 FPS native không nội suy RIFE (giữ nguyên độ sắc nét khung hình), kết hợp Sol-Attn sparse attention (từ CodecOPSD), FP8 Tensor Core (--fast-fp8) + NVIDIA RTX VSR 1080p, giữ DynamicVRAM & WanChunkFeedForward ổn định trên L4 24GB. Hỗ trợ 1–2 ảnh nhân vật (toàn thân + cận mặt tuỳ chọn) + 1 ảnh background tuỳ chọn (tự tách nền nhân vật qua SAM3).'],
+    scail2_full: ['SCAIL2 v4.6 · máy khỏe', 'Chọn 1 ảnh nhân vật, 1 video driving (và tuỳ chọn 1 ảnh background). Chạy FP16, xuất 1080×1920 trong ComfyUI và tự tải MP4 về máy.'],
     scail2_full_install: ['SCAIL2 Fast 15s · chỉ cài FP16', 'Cài ComfyUI, 5 custom nodes, SageAttention (wheel/compile) song song lúc tải 7 model FP16 bằng hf_xet/aria2c. Không cần ảnh hoặc video.'],
     scail2_install: ['SCAIL2 v4.6 installer', 'Kiểm tra disk nhanh, clone song song ComfyUI + 5 custom nodes, cài uv/SageAttention song song lúc tải toàn bộ 7 model bằng hf_xet/aria2c; không cần chọn input.'],
     minimax_h3_fl2va: ['MiniMax H3 FL2VA · 20 steps + Audio', 'Chọn 0–2 ảnh (1 ảnh = First Frame, 2 ảnh = First + Last Frame) và nhập Prompt. Tự tải song song (aria2c x16), chọn INT8 (cu130) hoặc FP8, bật SageAttention & expandable CUDA.'],
@@ -597,6 +666,11 @@ minimaxRealismLora?.addEventListener('change', syncMiniMaxCommand);
 minimaxUpscalePreset?.addEventListener('change', syncMiniMaxCommand);
 minimaxUpscaleShortEdge?.addEventListener('change', syncMiniMaxCommand);
 minimaxRtxVsrQuality?.addEventListener('change', syncMiniMaxCommand);
+scail2UpscalePreset?.addEventListener('change', syncScail2Command);
+scail2UpscaleShortEdge?.addEventListener('change', syncScail2Command);
+scail2RtxVsrQuality?.addEventListener('change', syncScail2Command);
+scail2RtxVsrSize?.addEventListener('change', syncScail2Command);
+scail2RtxVsrSharpen?.addEventListener('change', syncScail2Command);
 minimaxRtxVsrSize?.addEventListener('change', syncMiniMaxCommand);
 minimaxRtxVsrSharpen?.addEventListener('change', syncMiniMaxCommand);
 codecopsdPictureSize?.addEventListener('change', syncMiniMaxCommand);
@@ -742,6 +816,7 @@ cancelForm.addEventListener('submit', async (event) => {
 
 function getReferenceOrderLabel(type, index, preset) {
   const num = index + 1;
+  if (type === 'scene') return 'Background · scene_image';
   if (type === 'audio') return `<Audio ${num}>`;
   if (type === 'video') return minimaxH3Ref2vaPresets.includes(preset) ? `<Video ${num}>` : `Video ${num}`;
   if (minimaxH3Ref2vaPresets.includes(preset) || minimaxH3SwapPresets.includes(preset)) {
@@ -750,7 +825,7 @@ function getReferenceOrderLabel(type, index, preset) {
   if (minimaxH3Fl2vaPresets.includes(preset)) {
     return num === 1 ? 'Ảnh 1 · First' : num === 2 ? 'Ảnh 2 · Last' : `Ảnh ${num}`;
   }
-  if (preset === 'scail2_run_v53') {
+  if (scail2V53Presets.includes(preset)) {
     return num === 1 ? 'Ảnh 1 · Toàn thân' : num === 2 ? 'Ảnh 2 · Cận mặt' : `Ảnh ${num}`;
   }
   if (preset === 'h3_face_restore' && type === 'image') {
@@ -801,14 +876,15 @@ function renderReferencePreviews(picker) {
     removeBtn.setAttribute('aria-label', removeBtn.title);
     removeBtn.addEventListener('click', () => {
       const [removed] = files.splice(index, 1);
-      if (type === 'image') releaseImagePreviewUrl(removed);
+      if (type === 'image' || type === 'scene') releaseImagePreviewUrl(removed);
       renderReferencePreviews(picker);
+      syncScail2Command();
       syncMiniMaxCommand();
       syncH3FaceRestoreCommand();
     });
     top.append(badge, removeBtn);
     card.append(top);
-    if (type === 'image') {
+    if (type === 'image' || type === 'scene') {
       const thumbWrap = document.createElement('div');
       thumbWrap.className = 'image-thumb-wrap';
       const img = document.createElement('img');
@@ -817,19 +893,21 @@ function renderReferencePreviews(picker) {
       thumbWrap.appendChild(img);
       card.append(thumbWrap);
 
-      const option = document.createElement('label');
-      option.className = 'remove-background-option';
-      option.title = 'Tách nền trên máy này và ghép nền xám nhạt trước khi upload';
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.checked = imagesToCutOut.has(file);
-      checkbox.setAttribute('aria-label', `Remove background · ảnh ${index + 1} · ${file.name}`);
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) imagesToCutOut.add(file);
-        else imagesToCutOut.delete(file);
-      });
-      option.append(checkbox, 'Remove background');
-      card.append(option);
+      if (type === 'image') {
+        const option = document.createElement('label');
+        option.className = 'remove-background-option';
+        option.title = 'Tách nền trên máy này và ghép nền xám nhạt trước khi upload';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = imagesToCutOut.has(file);
+        checkbox.setAttribute('aria-label', `Remove background · ảnh ${index + 1} · ${file.name}`);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) imagesToCutOut.add(file);
+          else imagesToCutOut.delete(file);
+        });
+        option.append(checkbox, 'Remove background');
+        card.append(option);
+      }
     }
 
     const foot = document.createElement('div');
@@ -870,23 +948,30 @@ function renderReferencePreviews(picker) {
 for (const picker of referencePickers) {
   const { input, zone, files, extensions } = picker;
   const { type } = zone.dataset;
-  const matchesType = (file) => file.type.startsWith(`${type}/`) || extensions.test(file.name);
+  const isImageLike = type === 'image' || type === 'scene';
+  const matchesType = (file) => file.type.startsWith(isImageLike ? 'image/' : `${type}/`) || extensions.test(file.name);
   const addFiles = (incoming, filterByType) => {
     for (const file of incoming) {
-      if (type === 'image' && files.length >= 10) break;
       if (filterByType && !matchesType(file)) continue;
+      if (type === 'scene') {
+        files.forEach(releaseImagePreviewUrl);
+        files.splice(0, files.length, file);
+        break;
+      }
+      if (type === 'image' && files.length >= 10) break;
       files.push(file);
     }
     renderReferencePreviews(picker);
+    syncScail2Command();
     syncMiniMaxCommand();
     syncH3FaceRestoreCommand();
   };
   input.addEventListener('change', () => {
-    addFiles(input.files, type === 'image');
+    addFiles(input.files, isImageLike);
     input.value = '';
   });
   zone.querySelector('.reference-add-btn').addEventListener('click', () => input.click());
-  if (type === 'image') {
+  if (isImageLike) {
     zone.addEventListener('click', (event) => {
       if (!input.disabled && !event.target.closest('button, input, label')) zone.focus({ preventScroll: true });
     });
@@ -903,9 +988,10 @@ for (const picker of referencePickers) {
     });
   }
   zone.querySelector('.reference-clear-btn').addEventListener('click', () => {
-    if (type === 'image') files.forEach(releaseImagePreviewUrl);
+    if (isImageLike) files.forEach(releaseImagePreviewUrl);
     files.length = 0;
     renderReferencePreviews(picker);
+    syncScail2Command();
     syncMiniMaxCommand();
     syncH3FaceRestoreCommand();
   });
@@ -986,11 +1072,12 @@ form.addEventListener('submit', async (event) => {
   if (isRelayvsr && (videos < 1 || videos > 10)) return showFormError('RelayVSR X2 Upscale cần từ 1 đến 10 video.');
   if (isH3FaceRestore && (videos < 1 || videos > 10)) return showFormError('H3 Face Restore cần từ 1 đến 10 video.');
   if (isH3FaceRestore && images > 1) return showFormError('H3 Face Restore chỉ nhận tối đa 1 ảnh khuôn mặt tham chiếu (tuỳ chọn).');
-  const scail2Run = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'].includes(modelPreset.value);
-  if (modelPreset.value === 'scail2_run_v53' && (images < 1 || images > 2)) {
+  const scail2Run = scail2RunPresets.includes(modelPreset.value);
+  const isScail2V53Submit = scail2V53Presets.includes(modelPreset.value);
+  if (isScail2V53Submit && (images < 1 || images > 2)) {
     return showFormError('SCAIL2 v5.3 cần 1 hoặc 2 ảnh reference (1: Toàn thân, 2: Cận cảnh mặt).');
   }
-  if (scail2Run && modelPreset.value !== 'scail2_run_v53' && images !== 1) return showFormError('Run SCAIL2 cần đúng 1 ảnh reference.');
+  if (scail2Run && !isScail2V53Submit && images !== 1) return showFormError('Run SCAIL2 cần đúng 1 ảnh reference.');
   if (scail2Run && videos !== 1) return showFormError('Run SCAIL2 cần đúng 1 video driving.');
   if (isMiniMaxSwap && (images < 1 || images > 9)) return showFormError('MiniMax H3 Character Swap cần từ 1 đến 9 ảnh nhân vật.');
   if (isMiniMaxSwap && videos !== 1) return showFormError('MiniMax H3 Character Swap cần đúng 1 video reference.');

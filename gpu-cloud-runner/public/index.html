@@ -73,6 +73,25 @@
               </div>
               <div class="reference-preview-grid hidden" id="image-preview-grid"></div>
             </div>
+            <div class="dropzone hidden" data-type="scene" id="scene-dropzone" tabindex="0" role="group"
+              aria-labelledby="scene-drop-title" aria-describedby="scene-paste-hint">
+              <input id="reference-scene" name="sceneImage" type="file" accept="image/*" disabled />
+              <div class="reference-drop-head">
+                <div class="reference-drop-label">
+                  <span class="drop-icon image-icon"></span>
+                  <span class="reference-drop-copy">
+                    <strong id="scene-drop-title">Ảnh background / bối cảnh (tuỳ chọn · tối đa 1)</strong>
+                    <small>PNG, JPG, WEBP · Tự tách nền nhân vật qua SAM3 rồi ghép lên <code>scene_image</code></small>
+                    <small id="scene-paste-hint">Bấm vào vùng này rồi nhấn ⌘V hoặc Ctrl+V để dán ảnh nền.</small>
+                  </span>
+                </div>
+                <div class="reference-drop-actions">
+                  <button type="button" class="button secondary reference-add-btn" id="scene-add-btn">+ Chọn nền</button>
+                  <button type="button" class="reference-clear-btn hidden" id="scene-clear-btn" aria-label="Xoá ảnh nền">Xoá</button>
+                </div>
+              </div>
+              <div class="reference-preview-grid hidden" id="scene-preview-grid"></div>
+            </div>
             <div class="dropzone" data-type="video">
               <input id="reference-videos" name="videos" type="file" accept="video/*" multiple />
               <div class="reference-drop-head">
@@ -121,6 +140,8 @@
               <option value="scail2_run_20s">SCAIL2 v5.2 (RTX 4090 · 24GB FP8) · tối đa 20 giây</option>
               <option value="scail2_run_v53">SCAIL2 v5.3 (RTX 4090 · 2 ảnh toàn thân + cận mặt · Context) · tối đa 20
                 giây</option>
+              <option value="scail2_run_v53_fast">SCAIL2 v5.3 Fast (24fps + 4 steps + Sol-Attn + RTX VSR · khuyên dùng
+                L4) · tối đa 20 giây</option>
               <option value="scail2_full">SCAIL2 v4.6 · máy khỏe (FP16) · 15 giây</option>
               <option value="scail2_full_install">Máy khỏe (FP16) · chỉ cài setup</option>
               <option value="scail2_install">Máy yếu (FP8) · chỉ cài setup</option>
@@ -156,6 +177,49 @@
             </select></label>
           <div class="preset-note" id="preset-note"><strong>SCAIL2 v4.6 · tối đa 15 giây</strong><span>Chọn đúng 1 ảnh
               và 1 video. App tự giới hạn 450 frame, chạy workflow low-memory và tải MP4 về local.</span></div>
+          <div class="minimax-options hidden" id="scail2-options">
+            <label class="field">
+              <span>Auto-upscale sau khi tạo</span>
+              <select id="scail2-upscale-preset">
+                <option value="lanczos" selected>FFmpeg Lanczos · 1080×1920 (Mặc định · Nhanh trên CPU)</option>
+                <option value="rtx_vsr_upscale">NVIDIA RTX VSR · Siêu nhanh &amp; Nét (VFX · Ultra/High)</option>
+                <option value="relayvsr_x2_int8_convrot">RelayVSR X2 · INT8 ConvRot (ComfyUI · khuyên dùng L4)</option>
+                <option value="relayvsr_x2_original">RelayVSR X2 · Original BF16 (LightX2V)</option>
+                <option value="none">Tắt (Giữ video gốc 512×928)</option>
+              </select>
+            </label>
+            <label class="field hidden" id="scail2-upscale-edge-wrap">
+              <span>Độ phân giải sau auto-upscale</span>
+              <select id="scail2-upscale-short-edge">
+                <option value="0" selected>Native 2x gốc (512×928 → 1024×1856)</option>
+                <option value="1080">1080p Full HD (Lanczos · 1080×1920)</option>
+              </select>
+            </label>
+            <div class="minimax-options hidden" id="scail2-rtx-vsr-wrap">
+              <label class="field">
+                <span>Chất lượng RTX VSR</span>
+                <select id="scail2-rtx-vsr-quality">
+                  <option value="ultra" selected>Ultra (như workflow mẫu)</option>
+                  <option value="high">High</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Độ phân giải xuất RTX VSR</span>
+                <select id="scail2-rtx-vsr-size">
+                  <option value="short-edge" selected>Cạnh ngắn 1080 px · Giữ tỷ lệ gốc</option>
+                  <option value="portrait">1072×1920 · Crop giữa như workflow mẫu</option>
+                  <option value="2x">Gấp đôi kích thước · Giữ tỷ lệ gốc</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Làm nét sau RTX VSR</span>
+                <select id="scail2-rtx-vsr-sharpen">
+                  <option value="off" selected>Tắt</option>
+                  <option value="light">Nhẹ</option>
+                </select>
+              </label>
+            </div>
+          </div>
           <div class="minimax-options hidden" id="minimax-options">
             <label class="field">
               <span>Thời lượng</span>

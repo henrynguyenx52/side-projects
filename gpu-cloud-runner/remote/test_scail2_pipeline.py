@@ -366,6 +366,488 @@ class Scail2PipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Node 42 phải là LoadImage"):
                 PIPELINE.patch_workflow(source, destination, "a.png", "b.mp4", "result", "sageattn_qk_int8_pv_fp16_cuda")
 
+    def test_build_comfyui_command_sets_sage_mmap_pinned_and_vram_reserve_for_24gb(self):
+        cmd_24gb = PIPELINE.build_comfyui_command(Path("/workspace/ComfyUI"), 8189, vram_gib=22.5)
+        self.assertIn("--mmap-torch-files", cmd_24gb)
+        self.assertIn("--disable-pinned-memory", cmd_24gb)
+        self.assertIn("--use-sage-attention", cmd_24gb)
+        self.assertIn("--reserve-vram", cmd_24gb)
+        self.assertEqual(cmd_24gb[cmd_24gb.index("--reserve-vram") + 1], "1.5")
+
+        cmd_96gb = PIPELINE.build_comfyui_command(Path("/workspace/ComfyUI"), 8189, vram_gib=96.0)
+        self.assertIn("--use-sage-attention", cmd_96gb)
+        self.assertNotIn("--reserve-vram", cmd_96gb)
+
+    def test_build_comfyui_env_configures_persistent_compile_cache_and_expandable_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            comfy.mkdir()
+            volume = root / "volume"
+            volume.mkdir()
+
+            with patch.dict(PIPELINE.os.environ, {}, clear=True):
+                env_vol = PIPELINE.build_comfyui_env(comfy, cache_dir=str(volume))
+                self.assertIn("expandable_segments:True", env_vol["PYTORCH_CUDA_ALLOC_CONF"])
+                self.assertEqual(env_vol["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
+                self.assertEqual(env_vol["TORCHINDUCTOR_CACHE_DIR"], str(volume / ".scail2-compile-cache" / "inductor"))
+                self.assertEqual(env_vol["TRITON_CACHE_DIR"], str(volume / ".scail2-compile-cache" / "triton"))
+                self.assertTrue(Path(env_vol["TORCHINDUCTOR_CACHE_DIR"]).is_dir())
+                self.assertTrue(Path(env_vol["TRITON_CACHE_DIR"]).is_dir())
+
+                env_local = PIPELINE.build_comfyui_env(comfy, cache_dir="")
+                expected_local = comfy.resolve().parent / ".scail2-compile-cache"
+                self.assertEqual(env_local["TORCHINDUCTOR_CACHE_DIR"], str(expected_local / "inductor"))
+                self.assertEqual(env_local["TRITON_CACHE_DIR"], str(expected_local / "triton"))
+
+    def test_installation_ready_links_models_from_persistent_volume(self):
+        installer_spec = importlib.util.spec_from_file_location(
+            "scail2_installer", SCRIPT.with_name("scail2_installer.py")
+        )
+        installer_mod = importlib.util.module_from_spec(installer_spec)
+        installer_spec.loader.exec_module(installer_mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            volume = root / "volume"
+            for name, (subdir, _url) in installer_mod.MODEL_SPECS.items():
+                cached = volume / subdir / name
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_bytes(b"z" * (2 * 2**20))
+
+            with patch.dict(installer_mod.os.environ, {"SCAIL2_MODEL_CACHE": str(volume)}), patch.object(
+                installer_mod, "environment_files_ready", return_value=True
+            ), patch.object(installer_mod, "sageattention_ready", return_value=True):
+                self.assertTrue(PIPELINE.installation_ready(comfy, installer_mod))
+
+            for name, (subdir, _url) in installer_mod.MODEL_SPECS.items():
+                self.assertTrue((comfy / "models" / subdir / name).is_symlink())
+
+    def test_parses_upscale_arguments_and_builds_rtx_and_relayvsr_commands(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--upscale-preset", "rtx_vsr_upscale",
+            "--upscale-rtx-quality", "high",
+            "--upscale-rtx-size", "portrait",
+            "--upscale-rtx-sharpen",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertEqual(parsed.upscale_preset, "rtx_vsr_upscale")
+            self.assertEqual(parsed.upscale_rtx_quality, "high")
+            self.assertEqual(parsed.upscale_rtx_size, "portrait")
+            self.assertTrue(parsed.upscale_rtx_sharpen)
+
+        cmd = PIPELINE.build_rtx_vsr_command(
+            SCRIPT.parent,
+            [Path("/tmp/in.mp4")],
+            Path("/tmp/stage"),
+            quality="high",
+            size="portrait",
+            sharpen=True,
+        )
+        self.assertIn("--quality", cmd)
+        self.assertEqual(cmd[cmd.index("--quality") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--size") + 1], "portrait")
+        self.assertIn("--sharpen", cmd)
+
+        argv = PIPELINE.build_relayvsr_argv(
+            "relayvsr_x2_int8_convrot",
+            Path("/workspace/ComfyUI"),
+            [Path("/tmp/in.mp4")],
+            Path("/tmp/stage"),
+            short_edge=1080,
+            preserve_native=True,
+            port=8189,
+        )
+        self.assertEqual(argv[argv.index("--preset") + 1], "relayvsr_x2_int8_convrot")
+        self.assertEqual(argv[argv.index("--short-edge") + 1], "1080")
+        self.assertIn("--preserve-native", argv)
+
+    def test_select_primary_native_videos_skips_silent_intermediate(self):
+        videos = [
+            Path("/tmp/SCAIL2_00001_.mp4"),
+            Path("/tmp/SCAIL2_00001_-audio.mp4"),
+            Path("/tmp/SCAIL2_00002_.mp4"),
+        ]
+        self.assertEqual(
+            PIPELINE.select_primary_native_videos(videos),
+            [Path("/tmp/SCAIL2_00001_-audio.mp4"), Path("/tmp/SCAIL2_00002_.mp4")],
+        )
+
+    def test_run_post_upscale_supports_none_and_rtx_vsr(self):
+        installer_spec = importlib.util.spec_from_file_location(
+            "scail2_installer", SCRIPT.with_name("scail2_installer.py")
+        )
+        installer_mod = importlib.util.module_from_spec(installer_spec)
+        installer_spec.loader.exec_module(installer_mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root / "native" / "SCAIL2_00001_-audio.mp4"
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"native-mp4")
+
+            # Mode: none (keep native 512x928)
+            out_none = root / "out_none"
+            out_none.mkdir()
+            args_none = type("Args", (), {"upscale_preset": "none", "fps": 30, "rife_fps": 0.0})()
+            videos_none, report_none, rife_none = PIPELINE.run_post_upscale(
+                args_none, root / "ComfyUI", [native], out_none, SCRIPT.parent, installer_mod, {}
+            )
+            self.assertIsNone(report_none)
+            self.assertIsNone(rife_none)
+            self.assertEqual([p.name for p in videos_none], ["SCAIL2_00001_-audio.mp4"])
+            self.assertTrue((out_none / "SCAIL2_00001_-audio.mp4").is_file())
+
+            # Mode: rtx_vsr_upscale (keeps native + adds upscaled output)
+            out_rtx = root / "out_rtx"
+            out_rtx.mkdir()
+            args_rtx = type("Args", (), {
+                "upscale_preset": "rtx_vsr_upscale",
+                "upscale_rtx_quality": "ultra",
+                "upscale_rtx_size": "short-edge",
+                "upscale_rtx_sharpen": False,
+                "fps": 30,
+                "rife_fps": 0.0,
+                "port": 8189,
+            })()
+
+            def fake_rtx(_script_dir, _inputs, stage_dir, **_kw):
+                upscaled = Path(stage_dir) / "SCAIL2_00001_-audio_rtx-vsr.mp4"
+                upscaled.write_bytes(b"upscaled-mp4")
+                return {"upscaler": "NVIDIA RTX Video Super Resolution", "outputs": [upscaled.name]}
+
+            with patch.object(PIPELINE, "run_rtx_vsr_auto_upscale", side_effect=fake_rtx), patch(
+                "relayvsr_upscale_pipeline.release_local_cuda_cache"
+            ), patch("relayvsr_upscale_pipeline.verify_available_vram"):
+                videos_rtx, report_rtx, rife_rtx = PIPELINE.run_post_upscale(
+                    args_rtx, root / "ComfyUI", [native], out_rtx, SCRIPT.parent, installer_mod, {}
+                )
+            self.assertIsNone(rife_rtx)
+            self.assertEqual(
+                [p.name for p in videos_rtx],
+                ["SCAIL2_00001_-audio.mp4", "SCAIL2_00001_-audio_rtx-vsr.mp4"],
+            )
+            self.assertEqual(report_rtx["upscaler"], "NVIDIA RTX Video Super Resolution")
+            self.assertTrue((out_rtx / "SCAIL2_00001_-audio_rtx-vsr.mp4").is_file())
+
+    def test_v53_fast_patches_16fps_4steps_lightx2v_and_chains_rife_before_rtx_vsr(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--fps", "16", "--steps", "4", "--lightx2v-strength", "1.0",
+            "--rife-fps", "30", "--upscale-preset", "rtx_vsr_upscale",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertEqual(parsed.fps, 16)
+            self.assertEqual(parsed.steps, 4)
+            self.assertEqual(parsed.lightx2v_strength, 1.0)
+            self.assertEqual(parsed.rife_fps, 30.0)
+            self.assertEqual(parsed.upscale_preset, "rtx_vsr_upscale")
+
+        v53_source = WORKFLOW.with_name("SCAIL2_V53_4090_20S.json")
+        self.assertEqual(PIPELINE.workflow_frame_cap(v53_source, fps=16), 320)
+        ffmpeg_cmd = PIPELINE.build_ffmpeg_command(Path("in.mp4"), Path("out.mp4"), True, frame_cap=320, decode_height=928, fps=16)
+        self.assertIn("fps=16", ffmpeg_cmd[ffmpeg_cmd.index("-vf") + 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            out_fast = Path(directory) / "v53_fast.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                cap = PIPELINE.patch_workflow(
+                    v53_source, out_fast, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=240,
+                    face_image_name="face.png", scene_image_name="bg.png",
+                    fps=16, steps=4, lightx2v_strength=1.0,
+                )
+            self.assertEqual(cap, 240)
+            graph = json.loads(out_fast.read_text(encoding="utf-8"))
+            nodes = {node["id"]: node for node in graph["nodes"]}
+            self.assertEqual(nodes[32]["widgets_values"][0], "16")
+            self.assertEqual(nodes[41]["widgets_values"]["force_rate"], 16.0)
+            self.assertEqual(nodes[41]["widgets_values"]["frame_load_cap"], 240)
+            self.assertEqual(nodes[44]["widgets_values"]["frame_rate"], 16)
+            self.assertEqual(nodes[9]["widgets_values"][2], 1)
+            self.assertEqual(nodes[45]["widgets_values"][1], 4)
+            self.assertEqual(nodes[29]["widgets_values"][1], 1.0)
+            self.assertEqual(nodes[21]["widgets_values"][5], "context_sampling")
+            self.assertEqual(nodes[21]["widgets_values"][6], 241)
+            self.assertEqual(nodes[48]["widgets_values"], [0, 240])
+
+            # Verify RIFE runs first and feeds its 30fps MP4 into RTX VSR
+            installer_spec = importlib.util.spec_from_file_location(
+                "scail2_installer", SCRIPT.with_name("scail2_installer.py")
+            )
+            installer_mod = importlib.util.module_from_spec(installer_spec)
+            installer_spec.loader.exec_module(installer_mod)
+
+            root = Path(directory)
+            native = root / "native" / "SCAIL2_V53_00001_-audio.mp4"
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"native-16fps")
+            out_dir = root / "out_fast"
+            out_dir.mkdir()
+            args_fast = type("Args", (), {
+                "upscale_preset": "rtx_vsr_upscale",
+                "upscale_rtx_quality": "ultra",
+                "upscale_rtx_size": "short-edge",
+                "upscale_rtx_sharpen": False,
+                "fps": 16,
+                "rife_fps": 30.0,
+                "port": 8189,
+            })()
+
+            seen_rtx_inputs = []
+
+            def fake_rife(_args, _comfyui, videos, output_dir, _script_dir, _installer, _timings):
+                stage = output_dir / ".rife_stage"
+                stage.mkdir(parents=True, exist_ok=True)
+                rife_mp4 = stage / f"{videos[0].stem}_rife30.mp4"
+                rife_mp4.write_bytes(b"rife-30fps")
+                return [rife_mp4], [{"interpolator": "RIFE v4.26", "output": rife_mp4.name}]
+
+            def fake_rtx(_script_dir, inputs, stage_dir, **_kw):
+                seen_rtx_inputs.extend(p.name for p in inputs)
+                upscaled = Path(stage_dir) / f"{inputs[0].stem}_rtx-vsr.mp4"
+                upscaled.write_bytes(b"upscaled-30fps")
+                return {"upscaler": "NVIDIA RTX Video Super Resolution", "outputs": [upscaled.name]}
+
+            with patch.object(PIPELINE, "run_post_rife", side_effect=fake_rife), patch.object(
+                PIPELINE, "run_rtx_vsr_auto_upscale", side_effect=fake_rtx
+            ), patch("relayvsr_upscale_pipeline.release_local_cuda_cache"), patch(
+                "relayvsr_upscale_pipeline.verify_available_vram"
+            ):
+                videos_fast, up_report, rife_report = PIPELINE.run_post_upscale(
+                    args_fast, root / "ComfyUI", [native], out_dir, SCRIPT.parent, installer_mod, {}
+                )
+            self.assertEqual(seen_rtx_inputs, ["SCAIL2_V53_00001_-audio_rife30.mp4"])
+            self.assertEqual(rife_report[0]["interpolator"], "RIFE v4.26")
+            self.assertEqual(
+                [p.name for p in videos_fast],
+                ["SCAIL2_V53_00001_-audio_rife30.mp4", "SCAIL2_V53_00001_-audio_rife30_rtx-vsr.mp4"],
+            )
+            self.assertEqual(up_report["upscaler"], "NVIDIA RTX Video Super Resolution")
+
+    def test_wires_optional_scene_image_on_v46_v53_and_full_workflows_idempotently(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--scene-image", "bg.jpg",
+            "--video", "v.mp4", "--output-dir", "/o",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertEqual(parsed.scene_image, "bg.jpg")
+
+        v53_source = WORKFLOW.with_name("SCAIL2_V53_4090_20S.json")
+        full_source = WORKFLOW.with_name("22_v4.6_full_15s_fast.json")
+        full_spec = importlib.util.spec_from_file_location(
+            "scail2_full_pipeline", SCRIPT.with_name("scail2_full_pipeline.py")
+        )
+        full_mod = importlib.util.module_from_spec(full_spec)
+        full_spec.loader.exec_module(full_mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            # v5.3: 1 character + 1 background (no face close-up)
+            out_bg_only = Path(directory) / "v53_bg_only.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    v53_source, out_bg_only, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=360,
+                    face_image_name=None, scene_image_name="room_bg.png",
+                )
+            graph = json.loads(out_bg_only.read_text(encoding="utf-8"))
+            nodes = {node["id"]: node for node in graph["nodes"]}
+            ref_pack = nodes[34]
+            self.assertEqual(ref_pack["widgets_values"], [1, 0])
+            scene_slot = next(item for item in ref_pack["inputs"] if item["name"] == "scene_image")
+            self.assertIsNotNone(scene_slot["link"])
+            pack_link = next(link for link in graph["links"] if link[0] == scene_slot["link"])
+            resize_node = nodes[pack_link[1]]
+            self.assertEqual(resize_node["type"], "ImageResizeKJv2")
+            self.assertEqual(resize_node["title"], PIPELINE.SCENE_RESIZE_TITLE)
+            load_link_id = next(item for item in resize_node["inputs"] if item["name"] == "image")["link"]
+            load_link = next(link for link in graph["links"] if link[0] == load_link_id)
+            load_node = nodes[load_link[1]]
+            self.assertEqual(load_node["type"], "LoadImage")
+            self.assertEqual(load_node["widgets_values"][0], "room_bg.png")
+            self.assertEqual(load_node["title"], PIPELINE.SCENE_LOAD_TITLE)
+
+            # Verify SCAIL2ReferenceSAMBuilder is wired between node 34 and node 21
+            sam_builders = [n for n in graph["nodes"] if n.get("type") == "SCAIL2ReferenceSAMBuilder"]
+            self.assertEqual(len(sam_builders), 1)
+            sam_node = sam_builders[0]
+            self.assertEqual(sam_node["title"], PIPELINE.SCENE_SAM_BUILDER_TITLE)
+            self.assertEqual(sam_node["widgets_values"], [0.5, 1, 1])
+            video_ref_link_id = next(item for item in nodes[21]["inputs"] if item["name"] == "reference_image")["link"]
+            video_ref_link = next(link for link in graph["links"] if link[0] == video_ref_link_id)
+            self.assertEqual(video_ref_link[1], sam_node["id"])
+            sam_pack_link_id = next(item for item in sam_node["inputs"] if item["name"] == "reference_pack")["link"]
+            sam_pack_link = next(link for link in graph["links"] if link[0] == sam_pack_link_id)
+            self.assertEqual(sam_pack_link[1], 34)
+            sam_model_link_id = next(item for item in sam_node["inputs"] if item["name"] == "sam_model")["link"]
+            sam_model_link = next(link for link in graph["links"] if link[0] == sam_model_link_id)
+            self.assertEqual(sam_model_link[1], 28)
+            sam_cond_link_id = next(item for item in sam_node["inputs"] if item["name"] == "conditioning")["link"]
+            sam_cond_link = next(link for link in graph["links"] if link[0] == sam_cond_link_id)
+            self.assertEqual(sam_cond_link[1], 3)
+
+            # Re-patching with a different background + face close-up stays idempotent (no duplicate scene/SAM nodes)
+            out_repatched = Path(directory) / "v53_repatched.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    out_bg_only, out_repatched, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=360,
+                    face_image_name="face.png", scene_image_name="street_bg.jpg",
+                )
+            repatched = json.loads(out_repatched.read_text(encoding="utf-8"))
+            scene_loads = [n for n in repatched["nodes"] if n.get("title") == PIPELINE.SCENE_LOAD_TITLE]
+            scene_resizes = [n for n in repatched["nodes"] if n.get("title") == PIPELINE.SCENE_RESIZE_TITLE]
+            repatched_sams = [n for n in repatched["nodes"] if n.get("type") == "SCAIL2ReferenceSAMBuilder"]
+            self.assertEqual(len(scene_loads), 1)
+            self.assertEqual(len(scene_resizes), 1)
+            self.assertEqual(len(repatched_sams), 1)
+            self.assertEqual(scene_loads[0]["widgets_values"][0], "street_bg.jpg")
+            repatched_nodes = {n["id"]: n for n in repatched["nodes"]}
+            self.assertEqual(repatched_nodes[34]["widgets_values"], [1, 1])
+            self.assertEqual(repatched_nodes[55]["widgets_values"][0], "face.png")
+            # Nodes 28 and 3 should each have exactly 2 outgoing links (SAM3_VideoTrack + SAMBuilder)
+            self.assertEqual(len(repatched_nodes[28]["outputs"][0]["links"]), 2)
+            self.assertEqual(len(repatched_nodes[3]["outputs"][0]["links"]), 2)
+
+            # Re-patching without background removes injected scene & SAM nodes and restores direct 34 -> 21 link
+            out_cleared = Path(directory) / "v53_cleared.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    out_repatched, out_cleared, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=360,
+                    face_image_name=None, scene_image_name=None,
+                )
+            cleared = json.loads(out_cleared.read_text(encoding="utf-8"))
+            self.assertEqual([n for n in cleared["nodes"] if n.get("title") == PIPELINE.SCENE_LOAD_TITLE], [])
+            self.assertEqual([n for n in cleared["nodes"] if n.get("type") == "SCAIL2ReferenceSAMBuilder"], [])
+            cleared_nodes = {n["id"]: n for n in cleared["nodes"]}
+            cleared_pack = cleared_nodes[34]
+            cleared_slot = next(item for item in cleared_pack["inputs"] if item["name"] == "scene_image")
+            self.assertIsNone(cleared_slot["link"])
+            cleared_video_link_id = next(item for item in cleared_nodes[21]["inputs"] if item["name"] == "reference_image")["link"]
+            cleared_video_link = next(link for link in cleared["links"] if link[0] == cleared_video_link_id)
+            self.assertEqual(cleared_video_link[1], 34)
+            self.assertEqual(len(cleared_nodes[28]["outputs"][0]["links"]), 1)
+            self.assertEqual(len(cleared_nodes[3]["outputs"][0]["links"]), 1)
+
+            # Full FP16 workflow also wires scene_image + SAMBuilder
+            out_full = Path(directory) / "full_with_bg.json"
+            full_mod.patch_full_workflow(
+                full_source, out_full, "char.png", "drive.mp4", "job/res",
+                "sageattn_qk_int8_pv_fp8_cuda++", scene_image_name="studio_bg.png",
+            )
+            full_graph = json.loads(out_full.read_text(encoding="utf-8"))
+            full_pack = next(n for n in full_graph["nodes"] if n["id"] == 34)
+            full_slot = next(item for item in full_pack["inputs"] if item["name"] == "scene_image")
+            self.assertIsNotNone(full_slot["link"])
+            full_scene_loads = [n for n in full_graph["nodes"] if n.get("title") == PIPELINE.SCENE_LOAD_TITLE]
+            self.assertEqual(len(full_scene_loads), 1)
+            self.assertEqual(full_scene_loads[0]["widgets_values"][0], "studio_bg.png")
+            full_sams = [n for n in full_graph["nodes"] if n.get("type") == "SCAIL2ReferenceSAMBuilder"]
+            self.assertEqual(len(full_sams), 1)
+
+    def test_v53_fast_24fps_sol_attn_fast_fp8_and_vram_optimizations(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--fps", "24", "--steps", "4", "--lightx2v-strength", "1.0",
+            "--sol-attn", "--sol-tau", "1.1", "--sol-dense-blocks", "0, 1, 38, 39",
+            "--fast-fp8", "--disable-dynamic-vram", "--bypass-chunk-ffn",
+            "--upscale-preset", "rtx_vsr_upscale",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertEqual(parsed.fps, 24)
+            self.assertEqual(parsed.steps, 4)
+            self.assertEqual(parsed.lightx2v_strength, 1.0)
+            self.assertEqual(parsed.rife_fps, 0.0)
+            self.assertTrue(parsed.sol_attn)
+            self.assertEqual(parsed.sol_tau, 1.1)
+            self.assertEqual(parsed.sol_dense_blocks, "0, 1, 38, 39")
+            self.assertTrue(parsed.fast_fp8)
+            self.assertTrue(parsed.disable_dynamic_vram)
+            self.assertTrue(parsed.bypass_chunk_ffn)
+
+        cmd = PIPELINE.build_comfyui_command(
+            Path("/workspace/ComfyUI"),
+            8189,
+            vram_gib=22.6,
+            disable_dynamic_vram=True,
+            fast_fp8=True,
+        )
+        self.assertIn("--disable-dynamic-vram", cmd)
+        self.assertIn("--fast", cmd)
+        fast_idx = cmd.index("--fast")
+        self.assertEqual(cmd[fast_idx + 1 : fast_idx + 3], ["fp8_matrix_mult", "cublas_ops"])
+        env = PIPELINE.build_comfyui_env(Path("/workspace/ComfyUI"), cache_dir="")
+        self.assertEqual(env.get("TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS"), "1")
+
+        v53_source = WORKFLOW.with_name("SCAIL2_V53_4090_20S.json")
+        self.assertEqual(PIPELINE.workflow_frame_cap(v53_source, fps=24), 480)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out_opt = Path(directory) / "v53_fast_24fps.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                cap = PIPELINE.patch_workflow(
+                    v53_source, out_opt, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=360,
+                    face_image_name="face.png", scene_image_name="bg.png",
+                    fps=24, steps=4, lightx2v_strength=1.0,
+                    sol_attn=True, sol_tau=1.0, sol_dense_blocks="0, 1, 38, 39",
+                    bypass_chunk_ffn=True, disable_dynamic_vram=True,
+                )
+            self.assertEqual(cap, 360)
+            graph = json.loads(out_opt.read_text(encoding="utf-8"))
+            nodes = {node["id"]: node for node in graph["nodes"]}
+            # 24 FPS keeps SAM3 detect_interval=2 (12Hz), guarded 361 frames
+            self.assertEqual(nodes[32]["widgets_values"][0], "24")
+            self.assertEqual(nodes[41]["widgets_values"]["force_rate"], 24.0)
+            self.assertEqual(nodes[44]["widgets_values"]["frame_rate"], 24)
+            self.assertEqual(nodes[9]["widgets_values"][2], 2)
+            self.assertEqual(nodes[21]["widgets_values"][6], 361)
+            # WanChunkFeedForward (19) bypassed: 16 -> 23 directly
+            self.assertEqual(nodes[19]["mode"], 4)
+            lora_dpo_link_id = next(item for item in nodes[23]["inputs"] if item["name"] == "model")["link"]
+            lora_dpo_link = next(link for link in graph["links"] if link[0] == lora_dpo_link_id)
+            self.assertEqual(lora_dpo_link[1], 16)
+            # TorchCompileModelAdvanced (54) sets disable_dynamic_vram=True
+            self.assertTrue(nodes[54]["widgets_values"][7])
+            # BlockSparseAttention (sol-attn) inserted between 54 and 11 (ModelSamplingSD3)
+            sol_nodes = [n for n in graph["nodes"] if n.get("type") == "BlockSparseAttention"]
+            self.assertEqual(len(sol_nodes), 1)
+            sol = sol_nodes[0]
+            self.assertEqual(
+                sol["widgets_values"],
+                ["sol-attn", 1.0, 0.0, 1.0, "0, 1, 38, 39", 12288, 256, "exact_kv_and_rows", True],
+            )
+            sampling_link_id = next(item for item in nodes[11]["inputs"] if item["name"] == "model")["link"]
+            sampling_link = next(link for link in graph["links"] if link[0] == sampling_link_id)
+            self.assertEqual(sampling_link[1], sol["id"])
+            sol_in_link_id = next(item for item in sol["inputs"] if item["name"] == "model")["link"]
+            sol_in_link = next(link for link in graph["links"] if link[0] == sol_in_link_id)
+            self.assertEqual(sol_in_link[1], 54)
+
+            # Re-patching with sol_attn=False & torch_compile=False removes BlockSparseAttention cleanly
+            out_no_sol = Path(directory) / "v53_no_sol.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    out_opt, out_no_sol, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=False, target_frames=360,
+                    face_image_name=None, scene_image_name=None,
+                    fps=24, steps=4, lightx2v_strength=1.0,
+                    sol_attn=False, bypass_chunk_ffn=False, disable_dynamic_vram=False,
+                )
+            no_sol = json.loads(out_no_sol.read_text(encoding="utf-8"))
+            self.assertEqual([n for n in no_sol["nodes"] if n.get("type") == "BlockSparseAttention"], [])
+            no_sol_nodes = {n["id"]: n for n in no_sol["nodes"]}
+            no_sol_sampling_link_id = next(item for item in no_sol_nodes[11]["inputs"] if item["name"] == "model")["link"]
+            no_sol_sampling_link = next(link for link in no_sol["links"] if link[0] == no_sol_sampling_link_id)
+            self.assertEqual(no_sol_sampling_link[1], 29)
+
 
 if __name__ == "__main__":
     unittest.main()

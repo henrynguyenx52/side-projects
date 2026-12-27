@@ -18,8 +18,26 @@ from urllib.request import urlopen
 
 VIDEO_NODE_ID = 41
 IMAGE_NODE_ID = 42
+REFERENCE_RESIZE_NODE_ID = 17
 FACE_IMAGE_NODE_ID = 55
 REFERENCE_PACK_NODE_ID = 34
+SAM_MODEL_NODE_ID = 28
+SAM_COND_NODE_ID = 3
+SIMPLE_VIDEO_NODE_ID = 21
+CHUNK_FFN_NODE_ID = 19
+MODEL_SAMPLING_NODE_ID = 11
+SOURCE_FPS_NODE_ID = 32
+SAM3_TRACK_NODE_ID = 9
+LIGHTX2V_LORA_NODE_ID = 29
+SCHEDULER_NODE_ID = 45
+SCENE_LOAD_TITLE = "SCENE / BACKGROUND IMAGE | scene_image"
+SCENE_RESIZE_TITLE = "SCENE IMAGE | 1024 max, preserve original aspect"
+SCENE_SAM_BUILDER_TITLE = "SCENE REF SAM3 | cutout subject onto scene_image"
+SOL_ATTN_TITLE = "SOL-ATTN SPARSE ATTENTION | training-free speedup"
+DEFAULT_SOL_TAU = 1.0
+DEFAULT_SOL_DENSE_BLOCKS = "0, 1, 38, 39"
+DEFAULT_SOL_MIN_TOKENS = 12288
+DEFAULT_SOL_EXTRA_TOKENS = 256
 OUTPUT_NODE_ID = 44
 MODEL_NODE_ID = 16
 TRIM_NODE_ID = 48
@@ -31,14 +49,46 @@ EXTENDED_NATIVE_BOUND = 704
 GUARDED_GENERATION_FRAMES = 453
 
 
+UPSCALE_PRESETS = (
+    "lanczos",
+    "none",
+    "rtx_vsr_upscale",
+    "relayvsr_x2_int8_convrot",
+    "relayvsr_x2_original",
+)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="SCAIL2 v4.6–v5.3 end-to-end runner")
     parser.add_argument("--comfyui", required=True)
     parser.add_argument("--workflow", required=True)
     parser.add_argument("--image", nargs="+", required=True)
+    parser.add_argument("--scene-image", default=None)
     parser.add_argument("--video", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--port", type=int, default=8189)
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--lightx2v-strength", type=float, default=None)
+    parser.add_argument("--rife-fps", type=float, default=0.0)
+    parser.add_argument("--sol-attn", action="store_true", default=False)
+    parser.add_argument("--no-sol-attn", dest="sol_attn", action="store_false")
+    parser.add_argument("--sol-tau", type=float, default=DEFAULT_SOL_TAU)
+    parser.add_argument("--sol-dense-blocks", default=DEFAULT_SOL_DENSE_BLOCKS)
+    parser.add_argument("--fast-fp8", action="store_true", default=False)
+    parser.add_argument("--no-fast-fp8", dest="fast_fp8", action="store_false")
+    parser.add_argument("--disable-dynamic-vram", action="store_true", default=False)
+    parser.add_argument("--bypass-chunk-ffn", action="store_true", default=False)
+    parser.add_argument(
+        "--upscale-preset",
+        choices=list(UPSCALE_PRESETS),
+        default="lanczos",
+    )
+    parser.add_argument("--upscale-short-edge", type=int, default=0)
+    parser.add_argument("--upscale-preserve-native", action="store_true")
+    parser.add_argument("--upscale-rtx-quality", choices=["ultra", "high"], default="ultra")
+    parser.add_argument("--upscale-rtx-size", choices=["short-edge", "portrait", "2x"], default="short-edge")
+    parser.add_argument("--upscale-rtx-sharpen", action="store_true")
     return parser.parse_args()
 
 
@@ -63,10 +113,18 @@ def comfy_executable():
 def installation_ready(comfyui, installer):
     if not installer.environment_files_ready(comfyui):
         return False
+    active_cache = installer.resolve_model_cache_dir() if hasattr(installer, "resolve_model_cache_dir") else None
     for filename, (directory, _url) in installer.MODEL_SPECS.items():
-        model = comfyui / "models" / directory / filename
-        if not installer.model_cached(model):
-            return False
+        if hasattr(installer, "resolve_model_locations"):
+            _target, _comfy_dest, cached = installer.resolve_model_locations(
+                comfyui, directory, filename, cache_dir=active_cache
+            )
+            if not cached:
+                return False
+        else:
+            model = comfyui / "models" / directory / filename
+            if not installer.model_cached(model):
+                return False
     return installer.sageattention_ready(sys.executable)
 
 
@@ -113,7 +171,7 @@ def video_frame_count(source):
     raise RuntimeError(f"Không đọc được số frame của video {source}: {probe.stderr.strip()}")
 
 
-def build_ffmpeg_command(source, destination, has_audio, frame_cap=MAX_OUTPUT_FRAMES, decode_height=None):
+def build_ffmpeg_command(source, destination, has_audio, frame_cap=MAX_OUTPUT_FRAMES, decode_height=None, fps=30):
     command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-i", str(source)]
     if has_audio:
         command += ["-map", "0:v:0", "-map", "0:a:0", "-af", "apad"]
@@ -122,7 +180,7 @@ def build_ffmpeg_command(source, destination, has_audio, frame_cap=MAX_OUTPUT_FR
             "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
             "-map", "0:v:0", "-map", "1:a:0",
         ]
-    filters = ["fps=30"]
+    filters = [f"fps={int(fps)}"]
     if decode_height and decode_height > 0:
         # Match VHS_LoadVideo decode-time height cap so 416x736/448x800 crops keep full detail.
         filters.append(
@@ -145,11 +203,11 @@ def build_ffmpeg_command(source, destination, has_audio, frame_cap=MAX_OUTPUT_FR
     return command
 
 
-def normalize_video(source, destination, frame_cap=MAX_OUTPUT_FRAMES, decode_height=None):
-    print(f"Chuẩn hóa driving video: 30 FPS CFR, tối đa {frame_cap} frame (clip ngắn giữ nguyên thời lượng)", flush=True)
+def normalize_video(source, destination, frame_cap=MAX_OUTPUT_FRAMES, decode_height=None, fps=30):
+    print(f"Chuẩn hóa driving video: {int(fps)} FPS CFR, tối đa {frame_cap} frame (clip ngắn giữ nguyên thời lượng)", flush=True)
     has_audio = video_has_audio(source)
     print("Giữ audio gốc" if has_audio else "Video không có audio; thêm silent AAC track", flush=True)
-    subprocess.run(build_ffmpeg_command(source, destination, has_audio, frame_cap, decode_height), check=True)
+    subprocess.run(build_ffmpeg_command(source, destination, has_audio, frame_cap, decode_height, fps=fps), check=True)
     if not destination.is_file() or destination.stat().st_size == 0:
         raise RuntimeError("FFmpeg không tạo được driving video đã chuẩn hóa")
 
@@ -222,10 +280,11 @@ def wan_guard_count(target_frames):
     return (1 - (target_frames % 4)) % 4
 
 
-def configure_duration(workflow, target_frames):
+def configure_duration(workflow, target_frames, fps=30):
     """Adjust frame_load_cap, 4n+1 WAN guard chain, and output trim to match target_frames."""
     guard = wan_guard_count(target_frames)
     guarded_frames = target_frames + guard
+    fps = max(1, int(fps))
 
     video_node = find_node(workflow, VIDEO_NODE_ID, "VHS_LoadVideo")
     sampler_node = find_node(workflow, 21, "SCAIL2SimpleVideo")
@@ -236,7 +295,7 @@ def configure_duration(workflow, target_frames):
     driving_resize_node = find_node(workflow, 35, "ImageResizeKJv2")
 
     video_node["widgets_values"]["frame_load_cap"] = target_frames
-    video_node["title"] = f"DRIVING: load up to {target_frames} native 30fps frames ({target_frames / 30:.1f}s)"
+    video_node["title"] = f"DRIVING: load up to {target_frames} native {fps}fps frames ({target_frames / fps:.1f}s)"
     last_frame_node["widgets_values"] = [target_frames - 1, 1]
     last_frame_node["title"] = f"LAST FRAME ONLY | index {target_frames - 1} for {guarded_frames}-frame guard"
     sampler_values = sampler_node.get("widgets_values")
@@ -245,7 +304,7 @@ def configure_duration(workflow, target_frames):
     sampler_values[6] = guarded_frames
     sampler_node["title"] = f"SCAIL2 | {guarded_frames} guarded → {target_frames} output frames"
     trim_node["widgets_values"] = [0, target_frames]
-    trim_node["title"] = f"OUTPUT TRIM | first {target_frames} frames ({target_frames / 30:.1f}s at 30 FPS)"
+    trim_node["title"] = f"OUTPUT TRIM | first {target_frames} frames ({target_frames / fps:.1f}s at {fps} FPS)"
 
     extra_guard_ids = {
         node.get("id")
@@ -365,56 +424,244 @@ def detect_torch_compile_support():
     return enabled
 
 
-def configure_torch_compile(workflow, enable=None):
-    """Enable TorchCompileModelAdvanced on Ada+ GPUs or bypass it safely on Ampere."""
-    if enable is None:
+def detect_ada_fp8_support():
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        return torch.cuda.get_device_capability() >= (8, 9)
+    except Exception:
+        return False
+
+
+def sparse_attention_available(comfyui):
+    return (Path(comfyui) / "comfy_extras" / "nodes_sparse_attention.py").is_file()
+
+
+def bypass_passthrough_node(workflow, node, input_name="model"):
+    """Bypass a single-input/single-output passthrough node and rewire upstream -> downstream."""
+    nodes_by_id = {item.get("id"): item for item in workflow.get("nodes", [])}
+    node["mode"] = 4
+    model_input = next((item for item in node.get("inputs", []) if item.get("name") == input_name), None)
+    if model_input is None:
         return
+    in_link_id = model_input.get("link")
+    if in_link_id is None:
+        return
+    in_link = next((link for link in workflow.get("links", []) if link[0] == in_link_id), None)
+    if in_link is None:
+        return
+    upstream_id, upstream_slot = in_link[1], in_link[2]
+    upstream_node = nodes_by_id.get(upstream_id)
+    out_slot = next(iter(node.get("outputs", [])), None)
+    out_link_ids = list(out_slot.get("links") or []) if out_slot else []
+    for out_link_id in out_link_ids:
+        out_link = next((link for link in workflow.get("links", []) if link[0] == out_link_id), None)
+        if out_link is not None:
+            out_link[1] = upstream_id
+            out_link[2] = upstream_slot
+    if upstream_node is not None and upstream_slot < len(upstream_node.get("outputs", [])):
+        upstream_links = upstream_node["outputs"][upstream_slot].get("links")
+        if isinstance(upstream_links, list):
+            upstream_node["outputs"][upstream_slot]["links"] = [
+                lid for lid in upstream_links if lid != in_link_id
+            ] + [lid for lid in out_link_ids if lid not in upstream_links]
+    model_input["link"] = None
+    if out_slot is not None:
+        out_slot["links"] = []
+    workflow["links"] = [link for link in workflow.get("links", []) if link[0] != in_link_id]
+
+
+def configure_torch_compile(workflow, enable=None, disable_dynamic_vram=None):
+    """Enable TorchCompileModelAdvanced on Ada+ GPUs or bypass it safely on Ampere."""
     compile_nodes = [node for node in workflow.get("nodes", []) if node.get("type") == "TorchCompileModelAdvanced"]
     if not compile_nodes:
         return
-    nodes_by_id = {node.get("id"): node for node in workflow.get("nodes", [])}
     for compile_node in compile_nodes:
+        if disable_dynamic_vram is not None:
+            values = compile_node.get("widgets_values")
+            if isinstance(values, list) and len(values) >= 8:
+                values[7] = bool(disable_dynamic_vram)
+        if enable is None:
+            continue
         if enable:
             compile_node["mode"] = 0
             continue
-        compile_node["mode"] = 4
-        model_input = next((item for item in compile_node.get("inputs", []) if item.get("name") == "model"), None)
-        if model_input is None:
-            continue
-        in_link_id = model_input.get("link")
-        if in_link_id is None:
-            continue
-        in_link = next((link for link in workflow.get("links", []) if link[0] == in_link_id), None)
-        if in_link is None:
-            continue
-        upstream_id, upstream_slot = in_link[1], in_link[2]
-        upstream_node = nodes_by_id.get(upstream_id)
-        out_slot = next(iter(compile_node.get("outputs", [])), None)
-        out_link_ids = list(out_slot.get("links") or []) if out_slot else []
-        for out_link_id in out_link_ids:
-            out_link = next((link for link in workflow.get("links", []) if link[0] == out_link_id), None)
-            if out_link is not None:
-                out_link[1] = upstream_id
-                out_link[2] = upstream_slot
-        if upstream_node is not None and upstream_slot < len(upstream_node.get("outputs", [])):
-            upstream_links = upstream_node["outputs"][upstream_slot].get("links")
-            if isinstance(upstream_links, list):
-                upstream_node["outputs"][upstream_slot]["links"] = [
-                    lid for lid in upstream_links if lid != in_link_id
-                ] + [lid for lid in out_link_ids if lid not in upstream_links]
-        model_input["link"] = None
-        if out_slot is not None:
-            out_slot["links"] = []
-        workflow["links"] = [link for link in workflow.get("links", []) if link[0] != in_link_id]
+        bypass_passthrough_node(workflow, compile_node, input_name="model")
 
 
-def workflow_frame_cap(workflow_path):
+def configure_chunk_ffn(workflow, bypass=False):
+    """Bypass WanChunkFeedForward (node 19) when GPU VRAM has ample headroom."""
+    if not bypass:
+        return
+    chunk_nodes = [
+        node
+        for node in workflow.get("nodes", [])
+        if node.get("id") == CHUNK_FFN_NODE_ID and node.get("type") == "WanChunkFeedForward"
+    ]
+    for chunk_node in chunk_nodes:
+        bypass_passthrough_node(workflow, chunk_node, input_name="model")
+
+
+def configure_sol_attn(
+    workflow,
+    enable=False,
+    *,
+    tau=DEFAULT_SOL_TAU,
+    dense_blocks=DEFAULT_SOL_DENSE_BLOCKS,
+    min_tokens=DEFAULT_SOL_MIN_TOKENS,
+    extra_tokens=DEFAULT_SOL_EXTRA_TOKENS,
+):
+    """Insert or remove ComfyUI BlockSparseAttention (sol-attn) right before ModelSamplingSD3."""
+    stale_nodes = [
+        node
+        for node in workflow.get("nodes", [])
+        if node.get("type") == "BlockSparseAttention" and node.get("title") == SOL_ATTN_TITLE
+    ]
+    for stale_node in stale_nodes:
+        bypass_passthrough_node(workflow, stale_node, input_name="model")
+    if stale_nodes:
+        stale_ids = {node.get("id") for node in stale_nodes}
+        workflow["nodes"] = [node for node in workflow.get("nodes", []) if node.get("id") not in stale_ids]
+
+    if not enable:
+        return
+
+    sampling_node = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == MODEL_SAMPLING_NODE_ID and node.get("type") == "ModelSamplingSD3"
+        ),
+        None,
+    )
+    if sampling_node is None:
+        return
+    model_input_idx, model_input = next(
+        (
+            (idx, item)
+            for idx, item in enumerate(sampling_node.get("inputs", []))
+            if item.get("name") == "model"
+        ),
+        (None, None),
+    )
+    if model_input is None or model_input.get("link") is None:
+        return
+    upstream_link_id = model_input["link"]
+    upstream_link = next((link for link in workflow.get("links", []) if link[0] == upstream_link_id), None)
+    if upstream_link is None:
+        return
+
+    next_node_id = max((int(node.get("id", 0)) for node in workflow.get("nodes", [])), default=55) + 1
+    next_link_id = max((int(link[0]) for link in workflow.get("links", [])), default=71) + 1
+    sol_node_id = next_node_id
+    sol_to_sampling_link_id = next_link_id
+
+    # Redirect existing upstream link -> BlockSparseAttention input 0
+    upstream_link[3] = sol_node_id
+    upstream_link[4] = 0
+    upstream_link[5] = "MODEL"
+    model_input["link"] = sol_to_sampling_link_id
+
+    sol_node = {
+        "id": sol_node_id,
+        "type": "BlockSparseAttention",
+        "pos": [1550, 1080],
+        "size": [320, 260],
+        "flags": {},
+        "order": 25,
+        "mode": 0,
+        "title": SOL_ATTN_TITLE,
+        "inputs": [
+            {"label": "model", "name": "model", "type": "MODEL", "link": upstream_link_id},
+            {"label": "method", "name": "selection", "type": "COMBO", "widget": {"name": "selection"}, "link": None},
+            {"label": "tau", "name": "selection.tau", "type": "FLOAT", "widget": {"name": "selection.tau"}, "link": None},
+            {"label": "start_percent", "name": "start_percent", "type": "FLOAT", "widget": {"name": "start_percent"}, "link": None},
+            {"label": "end_percent", "name": "end_percent", "type": "FLOAT", "widget": {"name": "end_percent"}, "link": None},
+            {"label": "dense_blocks", "name": "dense_blocks", "type": "STRING", "widget": {"name": "dense_blocks"}, "link": None},
+            {"label": "min_tokens", "name": "min_tokens", "type": "INT", "widget": {"name": "min_tokens"}, "link": None},
+            {"label": "extra_tokens", "name": "extra_tokens", "type": "INT", "widget": {"name": "extra_tokens"}, "link": None},
+            {"label": "sink_conditioning", "name": "sink_conditioning", "type": "COMBO", "widget": {"name": "sink_conditioning"}, "link": None},
+            {"label": "verbose", "name": "verbose", "type": "BOOLEAN", "widget": {"name": "verbose"}, "link": None},
+        ],
+        "outputs": [
+            {"label": "model", "name": "model", "type": "MODEL", "links": [sol_to_sampling_link_id]},
+        ],
+        "properties": {"Node name for S&R": "BlockSparseAttention"},
+        "widgets_values": [
+            "sol-attn",
+            float(tau),
+            0.0,
+            1.0,
+            str(dense_blocks),
+            int(min_tokens),
+            int(extra_tokens),
+            "exact_kv_and_rows",
+            True,
+        ],
+    }
+    workflow["nodes"].append(sol_node)
+    workflow["links"].append(
+        [sol_to_sampling_link_id, sol_node_id, 0, MODEL_SAMPLING_NODE_ID, model_input_idx, "MODEL"]
+    )
+    workflow["last_node_id"] = max(int(workflow.get("last_node_id", 0)), sol_node_id)
+    workflow["last_link_id"] = max(int(workflow.get("last_link_id", 0)), sol_to_sampling_link_id)
+
+
+def workflow_frame_cap(workflow_path, fps=30):
     with workflow_path.open(encoding="utf-8") as handle:
         workflow = json.load(handle)
     video_node = find_node(workflow, VIDEO_NODE_ID, "VHS_LoadVideo")
     video_values = video_node.get("widgets_values")
     raw_cap = video_values.get("frame_load_cap") if isinstance(video_values, dict) else None
-    return EXTENDED_OUTPUT_FRAMES if raw_cap == EXTENDED_OUTPUT_FRAMES else MAX_OUTPUT_FRAMES
+    base_cap = EXTENDED_OUTPUT_FRAMES if raw_cap == EXTENDED_OUTPUT_FRAMES else MAX_OUTPUT_FRAMES
+    fps = max(1, int(fps))
+    if fps == 30:
+        return base_cap
+    return max(1, int(round(base_cap * fps / 30.0)))
+
+
+def configure_render_speed(workflow, *, fps=30, steps=None, lightx2v_strength=None):
+    """Override render FPS, SAM3 tracking stride, diffusion steps, and LightX2V LoRA strength."""
+    fps = max(1, int(fps))
+    fps_node = next((node for node in workflow.get("nodes", []) if node.get("id") == SOURCE_FPS_NODE_ID), None)
+    if fps_node is not None:
+        fps_values = fps_node.get("widgets_values")
+        if isinstance(fps_values, list) and fps_values:
+            fps_values[0] = str(fps) if isinstance(fps_values[0], str) else fps
+            fps_node["title"] = f"SOURCE FPS {fps} | single source of truth"
+
+    if fps <= 20:
+        sam_node = next(
+            (
+                node
+                for node in workflow.get("nodes", [])
+                if node.get("id") == SAM3_TRACK_NODE_ID and node.get("type") == "SAM3_VideoTrack"
+            ),
+            None,
+        )
+        if sam_node is not None and isinstance(sam_node.get("widgets_values"), list) and len(sam_node["widgets_values"]) >= 3:
+            sam_node["widgets_values"][2] = 1
+            sam_node["title"] = f"SAM3 detect every frame ({fps}Hz)"
+
+    if steps is not None:
+        if int(steps) < 1:
+            raise RuntimeError(f"Số steps không hợp lệ: {steps}")
+        sched_node = find_node(workflow, SCHEDULER_NODE_ID, "BasicScheduler")
+        sched_values = sched_node.get("widgets_values")
+        if not isinstance(sched_values, list) or len(sched_values) < 2:
+            raise RuntimeError("Node BasicScheduler không có widgets_values hợp lệ")
+        sched_values[1] = int(steps)
+        sched_node["title"] = f"{int(steps)} steps | patched by runner"
+
+    if lightx2v_strength is not None:
+        lora_node = find_node(workflow, LIGHTX2V_LORA_NODE_ID, "LoraLoaderModelOnly")
+        lora_values = lora_node.get("widgets_values")
+        if not isinstance(lora_values, list) or len(lora_values) < 2:
+            raise RuntimeError("Node LightX2V LoraLoaderModelOnly không có widgets_values hợp lệ")
+        lora_values[1] = float(lightx2v_strength)
+        lora_node["title"] = f"lightx2v {float(lightx2v_strength):g} | patched by runner"
 
 
 def workflow_runtime_options(workflow_path):
@@ -463,6 +710,214 @@ def configure_face_reference(workflow, face_image_name=None):
     ref_pack["title"] = "ONE CHARACTER | face close-up skipped"
 
 
+def configure_scene_reference(workflow, scene_image_name=None):
+    """Wire optional background image into SCAIL2ReferencePack.scene_image."""
+    ref_pack = find_node(workflow, REFERENCE_PACK_NODE_ID, "SCAIL2ReferencePack")
+    scene_slot = next(
+        (
+            (idx, item)
+            for idx, item in enumerate(ref_pack.get("inputs", []))
+            if item.get("name") == "scene_image"
+        ),
+        None,
+    )
+    if scene_slot is None:
+        if scene_image_name:
+            raise RuntimeError("Workflow SCAIL2ReferencePack không có cổng scene_image")
+        return
+
+    scene_slot_index, scene_input = scene_slot
+    disconnect_input(workflow, ref_pack, "scene_image")
+
+    # Clean up any previously injected scene/SAM nodes so re-patching stays idempotent.
+    stale_sam_nodes = [
+        node
+        for node in workflow.get("nodes", [])
+        if node.get("type") == "SCAIL2ReferenceSAMBuilder" and node.get("title") == SCENE_SAM_BUILDER_TITLE
+    ]
+    for stale_sam in stale_sam_nodes:
+        bypass_passthrough_node(workflow, stale_sam, input_name="reference_pack")
+    stale_ids = {
+        node.get("id")
+        for node in workflow.get("nodes", [])
+        if node.get("title") in {SCENE_LOAD_TITLE, SCENE_RESIZE_TITLE, SCENE_SAM_BUILDER_TITLE}
+    }
+    if stale_ids:
+        workflow["nodes"] = [node for node in workflow.get("nodes", []) if node.get("id") not in stale_ids]
+        removed_links = {
+            link[0]
+            for link in workflow.get("links", [])
+            if link[1] in stale_ids or link[3] in stale_ids
+        }
+        workflow["links"] = [link for link in workflow.get("links", []) if link[0] not in removed_links]
+        for candidate in workflow.get("nodes", []):
+            for output in candidate.get("outputs", []):
+                if isinstance(output.get("links"), list):
+                    output["links"] = [lid for lid in output["links"] if lid not in removed_links]
+
+    base_title = str(ref_pack.get("title", "")).replace(" + SCENE BG", "")
+    if not scene_image_name:
+        ref_pack["title"] = base_title
+        return
+
+    template_load = find_node(workflow, IMAGE_NODE_ID, "LoadImage")
+    template_resize = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == REFERENCE_RESIZE_NODE_ID and node.get("type") == "ImageResizeKJv2"
+        ),
+        None,
+    )
+    next_node_id = max((int(node.get("id", 0)) for node in workflow.get("nodes", [])), default=55) + 1
+    next_link_id = max((int(link[0]) for link in workflow.get("links", [])), default=71) + 1
+
+    scene_load = copy.deepcopy(template_load)
+    scene_load_id = next_node_id
+    next_node_id += 1
+    scene_load["id"] = scene_load_id
+    scene_load["pos"] = [30, 910]
+    scene_load["order"] = 3
+    scene_load["mode"] = 0
+    scene_load["title"] = SCENE_LOAD_TITLE
+    scene_load["widgets_values"] = [scene_image_name, "image"]
+    for output in scene_load.get("outputs", []):
+        if isinstance(output.get("links"), list):
+            output["links"] = []
+
+    if template_resize is not None:
+        scene_resize = copy.deepcopy(template_resize)
+        scene_resize_id = next_node_id
+        next_node_id += 1
+        load_to_resize_link_id = next_link_id
+        resize_to_pack_link_id = next_link_id + 1
+        next_link_id += 2
+
+        scene_resize["id"] = scene_resize_id
+        scene_resize["pos"] = [847, 500]
+        scene_resize["order"] = 9
+        scene_resize["mode"] = 0
+        scene_resize["title"] = SCENE_RESIZE_TITLE
+        for inp in scene_resize.get("inputs", []):
+            inp["link"] = load_to_resize_link_id if inp.get("name") == "image" else None
+        for output in scene_resize.get("outputs", []):
+            if isinstance(output.get("links"), list):
+                output["links"] = [resize_to_pack_link_id] if output.get("name") == "IMAGE" else []
+
+        scene_load["outputs"][0]["links"] = [load_to_resize_link_id]
+        scene_input["link"] = resize_to_pack_link_id
+        workflow["nodes"].extend([scene_load, scene_resize])
+        workflow["links"].extend([
+            [load_to_resize_link_id, scene_load_id, 0, scene_resize_id, 0, "IMAGE"],
+            [resize_to_pack_link_id, scene_resize_id, 0, REFERENCE_PACK_NODE_ID, scene_slot_index, "IMAGE"],
+        ])
+    else:
+        load_to_pack_link_id = next_link_id
+        next_link_id += 1
+        scene_load["outputs"][0]["links"] = [load_to_pack_link_id]
+        scene_input["link"] = load_to_pack_link_id
+        workflow["nodes"].append(scene_load)
+        workflow["links"].append(
+            [load_to_pack_link_id, scene_load_id, 0, REFERENCE_PACK_NODE_ID, scene_slot_index, "IMAGE"]
+        )
+
+    # Wire SCAIL2ReferenceSAMBuilder between SCAIL2ReferencePack (34) and
+    # SCAIL2SimpleVideo (21) so subject images get SAM3 foreground masks and
+    # composite cleanly onto scene_image instead of covering it with their original background.
+    sam_model_node = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == SAM_MODEL_NODE_ID and node.get("type") == "CheckpointLoaderSimple"
+        ),
+        None,
+    )
+    sam_cond_node = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == SAM_COND_NODE_ID and node.get("type") == "CLIPTextEncode"
+        ),
+        None,
+    )
+    simple_video_node = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == SIMPLE_VIDEO_NODE_ID and node.get("type") == "SCAIL2SimpleVideo"
+        ),
+        None,
+    )
+    if sam_model_node is not None and sam_cond_node is not None and simple_video_node is not None:
+        ref_input_idx, ref_input = next(
+            (
+                (idx, item)
+                for idx, item in enumerate(simple_video_node.get("inputs", []))
+                if item.get("name") == "reference_image"
+            ),
+            (None, None),
+        )
+        if ref_input is not None and ref_input.get("link") is not None:
+            pack_to_sam_link_id = ref_input["link"]
+            pack_to_sam_link = next(
+                (link for link in workflow.get("links", []) if link[0] == pack_to_sam_link_id), None
+            )
+            if pack_to_sam_link is not None and pack_to_sam_link[1] == REFERENCE_PACK_NODE_ID:
+                sam_builder_id = next_node_id
+                next_node_id += 1
+                sam_model_link_id = next_link_id
+                sam_cond_link_id = next_link_id + 1
+                sam_to_video_link_id = next_link_id + 2
+                next_link_id += 3
+
+                pack_to_sam_link[3] = sam_builder_id
+                pack_to_sam_link[4] = 0
+                pack_to_sam_link[5] = "SCAIL2_REFERENCE_PACK"
+                ref_input["link"] = sam_to_video_link_id
+
+                sam_model_links = sam_model_node["outputs"][0].setdefault("links", [])
+                if sam_model_link_id not in sam_model_links:
+                    sam_model_links.append(sam_model_link_id)
+                sam_cond_links = sam_cond_node["outputs"][0].setdefault("links", [])
+                if sam_cond_link_id not in sam_cond_links:
+                    sam_cond_links.append(sam_cond_link_id)
+
+                sam_builder = {
+                    "id": sam_builder_id,
+                    "type": "SCAIL2ReferenceSAMBuilder",
+                    "pos": [1880, 500],
+                    "size": [320, 210],
+                    "flags": {},
+                    "order": 15,
+                    "mode": 0,
+                    "title": SCENE_SAM_BUILDER_TITLE,
+                    "inputs": [
+                        {"label": "reference_pack", "name": "reference_pack", "type": "SCAIL2_REFERENCE_PACK", "link": pack_to_sam_link_id},
+                        {"label": "sam_model", "name": "sam_model", "type": "MODEL", "link": sam_model_link_id},
+                        {"label": "conditioning", "name": "conditioning", "type": "CONDITIONING", "link": sam_cond_link_id},
+                        {"label": "detection_threshold", "name": "detection_threshold", "type": "FLOAT", "widget": {"name": "detection_threshold"}, "link": None},
+                        {"label": "max_objects", "name": "max_objects", "type": "INT", "widget": {"name": "max_objects"}, "link": None},
+                        {"label": "detect_interval", "name": "detect_interval", "type": "INT", "widget": {"name": "detect_interval"}, "link": None},
+                    ],
+                    "outputs": [
+                        {"label": "reference_pack", "name": "reference_pack", "type": "SCAIL2_REFERENCE_PACK", "links": [sam_to_video_link_id]},
+                        {"label": "summary", "name": "summary", "type": "STRING", "links": []},
+                    ],
+                    "properties": {"Node name for S&R": "SCAIL2ReferenceSAMBuilder"},
+                    "widgets_values": [0.5, 1, 1],
+                }
+                workflow["nodes"].append(sam_builder)
+                workflow["links"].extend([
+                    [sam_model_link_id, SAM_MODEL_NODE_ID, 0, sam_builder_id, 1, "MODEL"],
+                    [sam_cond_link_id, SAM_COND_NODE_ID, 0, sam_builder_id, 2, "CONDITIONING"],
+                    [sam_to_video_link_id, sam_builder_id, 0, SIMPLE_VIDEO_NODE_ID, ref_input_idx, "IMAGE,SCAIL2_REFERENCE_PACK"],
+                ])
+
+    workflow["last_node_id"] = max(int(workflow.get("last_node_id", 0)), next_node_id - 1)
+    workflow["last_link_id"] = max(int(workflow.get("last_link_id", 0)), next_link_id - 1)
+    ref_pack["title"] = f"{base_title} + SCENE BG" if base_title else "SCENE BG"
+
+
 def ensure_context_sampling_plugin(comfyui, workflow_path, installer):
     """Update ComfyUI-SCAIL2-Easy if the workflow asks for context_sampling and local copy lacks it."""
     with workflow_path.open(encoding="utf-8") as handle:
@@ -495,23 +950,34 @@ def patch_workflow(
     torch_compile=None,
     target_frames=None,
     face_image_name=None,
+    scene_image_name=None,
+    fps=30,
+    steps=None,
+    lightx2v_strength=None,
+    sol_attn=False,
+    sol_tau=DEFAULT_SOL_TAU,
+    sol_dense_blocks=DEFAULT_SOL_DENSE_BLOCKS,
+    bypass_chunk_ffn=False,
+    disable_dynamic_vram=None,
 ):
     with source.open(encoding="utf-8") as handle:
         workflow = json.load(handle)
 
+    fps = max(1, int(fps))
     image_node = find_node(workflow, IMAGE_NODE_ID, "LoadImage")
     image_values = image_node.get("widgets_values")
     if not isinstance(image_values, list) or not image_values:
         raise RuntimeError("Node LoadImage không có widgets_values hợp lệ")
     image_values[0] = image_name
     configure_face_reference(workflow, face_image_name=face_image_name)
+    configure_scene_reference(workflow, scene_image_name=scene_image_name)
 
     video_node = find_node(workflow, VIDEO_NODE_ID, "VHS_LoadVideo")
     video_values = video_node.get("widgets_values")
     if not isinstance(video_values, dict):
         raise RuntimeError("Node VHS_LoadVideo không có widgets_values hợp lệ")
     video_values["video"] = video_name
-    video_values["force_rate"] = 30.0
+    video_values["force_rate"] = float(fps)
     # New VideoHelperSuite versions expose force_rate as FLOAT. Legacy v4.6
     # connected it to an Int node (rejected by comfy-cli), while v5.2 connects
     # SimpleMath+.FLOAT which is type-compatible and should be preserved.
@@ -521,19 +987,22 @@ def patch_workflow(
         force_rate_link = next((link for link in workflow.get("links", []) if link[0] == force_rate_link_id), None)
         if force_rate_link is None or force_rate_link[5] != "FLOAT":
             disconnect_input(workflow, video_node, "force_rate")
-    preset_cap = EXTENDED_OUTPUT_FRAMES if video_values.get("frame_load_cap") == EXTENDED_OUTPUT_FRAMES else MAX_OUTPUT_FRAMES
+    base_cap = EXTENDED_OUTPUT_FRAMES if video_values.get("frame_load_cap") == EXTENDED_OUTPUT_FRAMES else MAX_OUTPUT_FRAMES
+    preset_cap = base_cap if fps == 30 else max(1, int(round(base_cap * fps / 30.0)))
     effective_frames = min(int(target_frames), preset_cap) if target_frames is not None else preset_cap
-    if effective_frames != EXTENDED_OUTPUT_FRAMES or video_values.get("frame_load_cap") != EXTENDED_OUTPUT_FRAMES:
-        configure_duration(workflow, effective_frames)
+    if effective_frames != EXTENDED_OUTPUT_FRAMES or video_values.get("frame_load_cap") != EXTENDED_OUTPUT_FRAMES or fps != 30:
+        configure_duration(workflow, effective_frames, fps=fps)
 
     output_node = find_node(workflow, OUTPUT_NODE_ID, "VHS_VideoCombine")
     output_values = output_node.get("widgets_values")
     if not isinstance(output_values, dict):
         raise RuntimeError("Node VHS_VideoCombine không có widgets_values hợp lệ")
     output_values["filename_prefix"] = output_prefix
-    output_values["frame_rate"] = 30
+    output_values["frame_rate"] = fps
     output_values["no_preview"] = True
     output_node["title"] = "LOW MEMORY NATIVE OUTPUT | runner upscales after ComfyUI exits"
+
+    configure_render_speed(workflow, fps=fps, steps=steps, lightx2v_strength=lightx2v_strength)
 
     # Holding 450 float frames at 1080x1920 costs roughly 11.2 GiB. Keep the
     # frames at their native generation size inside ComfyUI, encode them, then
@@ -552,7 +1021,14 @@ def patch_workflow(
     else:
         model_values[4] = detect_sage_attention_mode()
 
-    configure_torch_compile(workflow, enable=torch_compile)
+    configure_chunk_ffn(workflow, bypass=bypass_chunk_ffn)
+    configure_torch_compile(workflow, enable=torch_compile, disable_dynamic_vram=disable_dynamic_vram)
+    configure_sol_attn(
+        workflow,
+        enable=sol_attn,
+        tau=sol_tau,
+        dense_blocks=sol_dense_blocks,
+    )
 
     destination.write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
     return video_values["frame_load_cap"]
@@ -603,11 +1079,121 @@ def recover_disconnected_job(port, prompt_id, timeout=300):
     return False
 
 
-def start_comfyui(comfyui, port, log_path):
+def detect_gpu_vram_gib():
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return 0.0
+        return round(torch.cuda.get_device_properties(0).total_memory / 2**30, 2)
+    except Exception:
+        return 0.0
+
+
+def resolve_compile_cache_root(comfyui, cache_dir=None):
+    """Choose a persistent directory for TorchInductor and Triton compile caches."""
+    if cache_dir is not None:
+        raw_cache = cache_dir
+    else:
+        raw_cache = (
+            os.environ.get("SCAIL2_MODEL_CACHE")
+            or os.environ.get("MINIMAX_H3_MODEL_CACHE")
+            or "/mnt/minimax-h3"
+        )
+    if raw_cache:
+        candidate = Path(raw_cache)
+        if candidate.is_dir() and os.access(candidate, os.W_OK):
+            return candidate / ".scail2-compile-cache"
+    return Path(comfyui).resolve().parent / ".scail2-compile-cache"
+
+
+def build_comfyui_command(
+    comfyui,
+    port,
+    *,
+    vram_gib=0.0,
+    use_sage_attention=True,
+    disable_pinned_memory=True,
+    disable_dynamic_vram=False,
+    fast_fp8=False,
+):
+    command = [
+        sys.executable,
+        str(Path(comfyui) / "main.py"),
+        "--listen", "127.0.0.1",
+        "--port", str(port),
+        "--mmap-torch-files",
+    ]
+    if disable_pinned_memory:
+        command.append("--disable-pinned-memory")
+    if use_sage_attention:
+        command.append("--use-sage-attention")
+    if disable_dynamic_vram:
+        command.append("--disable-dynamic-vram")
+    if fast_fp8:
+        command += ["--fast", "fp8_matrix_mult", "cublas_ops"]
+    # Keep VRAM headroom on 24 GiB GPUs (L4 / RTX 4090) during context_sampling & VAE decode.
+    if 0 < vram_gib <= 25.0:
+        command += ["--reserve-vram", "1.5"]
+    return command
+
+
+def build_comfyui_env(comfyui, *, cache_dir=None, extra_env=None):
+    env = os.environ.copy()
+    alloc_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    if "expandable_segments" not in alloc_conf:
+        env["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(filter(None, [alloc_conf, "expandable_segments:True"]))
+    compile_root = resolve_compile_cache_root(comfyui, cache_dir=cache_dir)
+    inductor_dir = Path(env.get("TORCHINDUCTOR_CACHE_DIR") or (compile_root / "inductor"))
+    triton_dir = Path(env.get("TRITON_CACHE_DIR") or (compile_root / "triton"))
+    try:
+        inductor_dir.mkdir(parents=True, exist_ok=True)
+        triton_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
+    env.setdefault("TRITON_CACHE_DIR", str(triton_dir))
+    env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    env.setdefault("TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS", "1")
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(value)
+    return env
+
+
+def start_comfyui(
+    comfyui,
+    port,
+    log_path,
+    *,
+    vram_gib=0.0,
+    use_sage_attention=True,
+    disable_pinned_memory=True,
+    disable_dynamic_vram=False,
+    fast_fp8=False,
+    cache_dir=None,
+    extra_env=None,
+):
     log_file = log_path.open("w", encoding="utf-8")
+    command = build_comfyui_command(
+        comfyui,
+        port,
+        vram_gib=vram_gib,
+        use_sage_attention=use_sage_attention,
+        disable_pinned_memory=disable_pinned_memory,
+        disable_dynamic_vram=disable_dynamic_vram,
+        fast_fp8=fast_fp8,
+    )
+    env = build_comfyui_env(comfyui, cache_dir=cache_dir, extra_env=extra_env)
+    print("Khởi động ComfyUI:", " ".join(command), flush=True)
+    print(f"Cache torch.compile: {env.get('TORCHINDUCTOR_CACHE_DIR')}", flush=True)
     process = subprocess.Popen(
-        [sys.executable, str(comfyui / "main.py"), "--listen", "127.0.0.1", "--port", str(port)],
+        command,
         cwd=comfyui,
+        env=env,
         stdout=log_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -714,6 +1300,206 @@ def upscale_outputs(sources, local_output_dir):
     return outputs
 
 
+def select_primary_native_videos(videos):
+    """Drop silent intermediate MP4 when VHS wrote a matching *-audio.mp4 sibling."""
+    video_set = set(videos)
+    selected = []
+    for source in videos:
+        if source.with_name(f"{source.stem}-audio.mp4") in video_set:
+            continue
+        selected.append(source)
+    return selected
+
+
+def build_rtx_vsr_command(script_dir, input_paths, stage_dir, *, quality="ultra", size="short-edge", sharpen=False):
+    script_path = Path(script_dir) / "rtx_vsr_upscale_pipeline.py"
+    if not script_path.is_file():
+        raise RuntimeError(f"Không tìm thấy rtx_vsr_upscale_pipeline.py tại {script_path}")
+    cmd = [
+        sys.executable,
+        str(script_path),
+        "--inputs",
+        *[str(item) for item in input_paths],
+        "--output-dir",
+        str(stage_dir),
+        "--quality",
+        quality,
+        "--size",
+        size,
+    ]
+    if sharpen:
+        cmd.append("--sharpen")
+    return cmd
+
+
+def run_rtx_vsr_auto_upscale(script_dir, input_paths, stage_dir, *, quality="ultra", size="short-edge", sharpen=False):
+    """Run rtx_vsr_upscale_pipeline.py in a subprocess so NGX compat re-exec never re-runs SCAIL2."""
+    cmd = build_rtx_vsr_command(
+        script_dir,
+        input_paths,
+        stage_dir,
+        quality=quality,
+        size=size,
+        sharpen=sharpen,
+    )
+    subprocess.run(cmd, check=True)
+    report_path = Path(stage_dir) / "run-report.json"
+    if not report_path.is_file():
+        raise RuntimeError(f"RTX VSR hoàn tất nhưng không tìm thấy {report_path}")
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def build_relayvsr_argv(
+    preset,
+    comfyui,
+    input_paths,
+    stage_dir,
+    *,
+    short_edge=0,
+    preserve_native=False,
+    port=8189,
+):
+    argv = [
+        "--preset",
+        preset,
+        "--comfyui",
+        str(comfyui),
+        "--inputs",
+        *[str(path) for path in input_paths],
+        "--output-dir",
+        str(stage_dir),
+        "--short-edge",
+        str(int(short_edge or 0)),
+        "--port",
+        str(port),
+    ]
+    if preserve_native:
+        argv.append("--preserve-native")
+    return argv
+
+
+def copy_native_outputs(sources, local_output_dir):
+    outputs = []
+    for source in sources:
+        destination = local_output_dir / source.name
+        shutil.copy2(source, destination)
+        outputs.append(destination)
+        print(f"Thu output gốc: {destination.name} ({destination.stat().st_size / 2**20:.1f} MiB)", flush=True)
+    return outputs
+
+
+def run_post_rife(args, comfyui, native_videos, output_dir, script_dir, installer, timings):
+    """Interpolate native videos from render FPS to args.rife_fps using RIFE v4.26 on GPU."""
+    selected = select_primary_native_videos(native_videos)
+    target_fps = float(getattr(args, "rife_fps", 0.0) or 0.0)
+    render_fps = float(getattr(args, "fps", 30) or 30)
+    if target_fps <= 0 or target_fps <= render_fps + 0.1:
+        return selected, None
+
+    rife_script = Path(script_dir) / "rife_interpolate.py"
+    if not rife_script.is_file():
+        raise RuntimeError(f"Không tìm thấy rife_interpolate.py tại {rife_script}")
+    spec = importlib.util.spec_from_file_location("rife_interpolate", rife_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Không load được {rife_script}")
+    rife_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rife_mod)
+
+    stage_dir = output_dir / ".rife_stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    fps_tag = int(round(target_fps))
+    crf = 12 if args.upscale_preset == "none" else 6
+    interpolated = []
+    reports = []
+    with installer.record_stage(timings, "rife_interpolate"):
+        for source in selected:
+            dest = stage_dir / f"{source.stem}_rife{fps_tag}.mp4"
+            reports.append(
+                rife_mod.interpolate_video(
+                    source,
+                    dest,
+                    target_fps=target_fps,
+                    comfyui=comfyui,
+                    crf=crf,
+                )
+            )
+            interpolated.append(dest)
+    return interpolated, reports
+
+
+def run_post_upscale(args, comfyui, native_videos, output_dir, script_dir, installer, timings):
+    """Apply configured post-render RIFE interpolation and upscale (Lanczos, none, RTX VSR, or RelayVSR X2)."""
+    selected, rife_report = run_post_rife(args, comfyui, native_videos, output_dir, script_dir, installer, timings)
+    rife_stage_dir = output_dir / ".rife_stage"
+    try:
+        if args.upscale_preset == "lanczos":
+            with installer.record_stage(timings, "upscale"):
+                return upscale_outputs(selected, output_dir), None, rife_report
+
+        with installer.record_stage(timings, "collect_outputs"):
+            outputs = copy_native_outputs(selected, output_dir)
+
+        if args.upscale_preset == "none":
+            return outputs, None, rife_report
+
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        try:
+            import relayvsr_upscale_pipeline as relayvsr
+        except ImportError:
+            relayvsr = None
+
+        if relayvsr is not None:
+            relayvsr.release_local_cuda_cache()
+            relayvsr.verify_available_vram(label=f"Auto-upscale {args.upscale_preset}")
+
+        stage_dir = output_dir / ".upscale_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if args.upscale_preset == "rtx_vsr_upscale":
+                with installer.record_stage(timings, "auto_upscale"):
+                    upscale_report = run_rtx_vsr_auto_upscale(
+                        script_dir,
+                        outputs,
+                        stage_dir,
+                        quality=args.upscale_rtx_quality,
+                        size=args.upscale_rtx_size,
+                        sharpen=args.upscale_rtx_sharpen,
+                    )
+            else:
+                if relayvsr is None:
+                    raise RuntimeError(f"Không tìm thấy relayvsr_upscale_pipeline.py tại {script_dir}")
+                upscale_argv = build_relayvsr_argv(
+                    args.upscale_preset,
+                    comfyui,
+                    outputs,
+                    stage_dir,
+                    short_edge=args.upscale_short_edge,
+                    preserve_native=args.upscale_preserve_native,
+                    port=args.port,
+                )
+                with installer.record_stage(timings, "auto_upscale"):
+                    upscale_report = relayvsr.main(upscale_argv)
+
+            for upscaled_name in upscale_report.get("outputs", []):
+                src_up = stage_dir / upscaled_name
+                if src_up.is_file():
+                    dest_up = output_dir / upscaled_name
+                    shutil.copy2(src_up, dest_up)
+                    outputs.append(dest_up)
+                    print(f"Thu output upscale: {dest_up.name} ({dest_up.stat().st_size / 2**20:.1f} MiB)", flush=True)
+            for diag in ("comfyui.log", "relayvsr-api-prompt.json"):
+                diag_src = stage_dir / diag
+                if diag_src.is_file():
+                    shutil.copy2(diag_src, output_dir / f"upscale-{diag}")
+            return outputs, upscale_report, rife_report
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    finally:
+        if rife_stage_dir.is_dir():
+            shutil.rmtree(rife_stage_dir, ignore_errors=True)
+
+
 def stop_comfyui(process, log_file):
     if process is not None and process.poll() is None:
         process.terminate()
@@ -735,12 +1521,19 @@ def main():
         raise RuntimeError("SCAIL2 chỉ nhận tối đa 2 ảnh tham chiếu (1: Toàn thân, 2: Cận cảnh mặt)")
     image = images[0]
     face_image = images[1] if len(images) > 1 else None
+    scene_image = Path(args.scene_image).resolve() if args.scene_image else None
     video = Path(args.video).resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     script_dir = Path(__file__).resolve().parent
 
-    if not image.is_file() or (face_image is not None and not face_image.is_file()) or not video.is_file() or not workflow.is_file():
+    if (
+        not image.is_file()
+        or (face_image is not None and not face_image.is_file())
+        or (scene_image is not None and not scene_image.is_file())
+        or not video.is_file()
+        or not workflow.is_file()
+    ):
         raise RuntimeError("Thiếu ảnh, video hoặc workflow trên remote")
 
     installer = load_installer(script_dir)
@@ -761,14 +1554,43 @@ def main():
         if face_image is not None
         else None
     )
+    scene_target = (
+        comfy_input_root / f"{input_prefix}-scene{scene_image.suffix.lower() or '.png'}"
+        if scene_image is not None
+        else None
+    )
     # VHS enumerates videos from the input root when ComfyUI starts. Keeping the
     # generated video at the root makes it appear in the server's COMBO options.
-    video_target = comfy_input_root / f"{input_prefix}-driving-30fps.mp4"
+    render_fps = max(1, int(args.fps))
+    video_target = comfy_input_root / f"{input_prefix}-driving-{render_fps}fps.mp4"
     relative_output_dir = Path("gpu-cloud-runner") / job_tag
     patched_workflow = workflow.parent / "scail2-run.json"
-    frame_cap = workflow_frame_cap(workflow)
+    frame_cap = workflow_frame_cap(workflow, fps=render_fps)
     decode_height, output_name_prefix = workflow_runtime_options(workflow)
     torch_compile = detect_torch_compile_support()
+    vram_gib = detect_gpu_vram_gib()
+    if vram_gib > 0:
+        print(f"GPU VRAM: {vram_gib:.1f} GiB", flush=True)
+
+    use_sol_attn = bool(args.sol_attn)
+    if use_sol_attn and not sparse_attention_available(comfyui):
+        print(
+            "ComfyUI chưa có comfy_extras/nodes_sparse_attention.py (yêu cầu >= v0.44); bỏ qua Sol-Attn",
+            flush=True,
+        )
+        use_sol_attn = False
+    use_fast_fp8 = bool(args.fast_fp8)
+    if use_fast_fp8 and not detect_ada_fp8_support():
+        print("GPU không phải Ada/SM89+; bỏ qua --fast fp8_matrix_mult cublas_ops", flush=True)
+        use_fast_fp8 = False
+    use_disable_dynamic_vram = bool(args.disable_dynamic_vram)
+    if use_disable_dynamic_vram and 0 < vram_gib < 32.0:
+        print(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ DynamicVRAM để tránh OOM", flush=True)
+        use_disable_dynamic_vram = False
+    use_bypass_chunk_ffn = bool(args.bypass_chunk_ffn)
+    if use_bypass_chunk_ffn and 0 < vram_gib < 32.0:
+        print(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ WanChunkFeedForward để tránh OOM", flush=True)
+        use_bypass_chunk_ffn = False
 
     port = reserve_port(args.port)
     comfy_log = output_dir / "comfyui.log"
@@ -779,10 +1601,13 @@ def main():
             shutil.copy2(image, image_target)
             if face_image is not None and face_target is not None:
                 shutil.copy2(face_image, face_target)
-            normalize_video(video, video_target, frame_cap, decode_height=decode_height)
+            if scene_image is not None and scene_target is not None:
+                shutil.copy2(scene_image, scene_target)
+                print(f"Đã nạp ảnh background (scene_image + SAM3 cutout): {scene_image.name}", flush=True)
+            normalize_video(video, video_target, frame_cap, decode_height=decode_height, fps=render_fps)
             actual_frames = min(video_frame_count(video_target), frame_cap)
             print(
-                f"Driving video sau chuẩn hóa: {actual_frames}/{frame_cap} frame ({actual_frames / 30:.1f}s @ 30 FPS)",
+                f"Driving video sau chuẩn hóa: {actual_frames}/{frame_cap} frame ({actual_frames / render_fps:.1f}s @ {render_fps} FPS)",
                 flush=True,
             )
         target_frames = patch_workflow(
@@ -795,14 +1620,36 @@ def main():
             torch_compile=torch_compile,
             target_frames=actual_frames,
             face_image_name=face_target.name if face_target is not None else None,
+            scene_image_name=scene_target.name if scene_target is not None else None,
+            fps=render_fps,
+            steps=args.steps,
+            lightx2v_strength=args.lightx2v_strength,
+            sol_attn=use_sol_attn,
+            sol_tau=args.sol_tau,
+            sol_dense_blocks=args.sol_dense_blocks,
+            bypass_chunk_ffn=use_bypass_chunk_ffn,
+            disable_dynamic_vram=use_disable_dynamic_vram,
         )
         print(
-            f"Workflow đã patch ({target_frames} frame): model node {MODEL_NODE_ID}, "
-            f"image node {IMAGE_NODE_ID}, video node {VIDEO_NODE_ID}, output node {OUTPUT_NODE_ID}",
+            f"Workflow đã patch ({target_frames} frame @ {render_fps} FPS"
+            f"{f', {args.steps} steps' if args.steps else ''}"
+            f"{f', lightx2v={args.lightx2v_strength:g}' if args.lightx2v_strength is not None else ''}"
+            f"{f', sol-attn(tau={args.sol_tau:g})' if use_sol_attn else ''}"
+            f"{', fast-fp8' if use_fast_fp8 else ''}"
+            f"{', no-dynamic-vram' if use_disable_dynamic_vram else ''}"
+            f"{', no-chunk-ffn' if use_bypass_chunk_ffn else ''}): "
+            f"model node {MODEL_NODE_ID}, image node {IMAGE_NODE_ID}, video node {VIDEO_NODE_ID}, output node {OUTPUT_NODE_ID}",
             flush=True,
         )
         with installer.record_stage(timings, "comfyui_start"):
-            process, log_file = start_comfyui(comfyui, port, comfy_log)
+            process, log_file = start_comfyui(
+                comfyui,
+                port,
+                comfy_log,
+                vram_gib=vram_gib,
+                disable_dynamic_vram=use_disable_dynamic_vram,
+                fast_fp8=use_fast_fp8,
+            )
         try:
             with installer.record_stage(timings, "render"):
                 run_workflow(patched_workflow, port)
@@ -813,18 +1660,44 @@ def main():
             suffix = f"\n--- ComfyUI log tail ---\n{tail}" if tail else ""
             raise RuntimeError(f"{error}{suffix}") from error
         native_videos = find_outputs(comfyui, relative_output_dir)
-        # Reclaim FP8 diffusion/VAE/SAM/T5 memory before CPU-side upscale.
+        # Reclaim FP8 diffusion/VAE/SAM/T5 memory before post-render RIFE / upscale.
+        needs_gpu_post = args.upscale_preset not in {"lanczos", "none"} or float(args.rife_fps or 0.0) > render_fps
+        if needs_gpu_post:
+            if str(script_dir) not in sys.path:
+                sys.path.insert(0, str(script_dir))
+            try:
+                import relayvsr_upscale_pipeline as relayvsr
+
+                relayvsr.release_comfyui_memory(port)
+            except Exception:
+                pass
         stop_comfyui(process, log_file)
         process = None
         log_file = None
-        with installer.record_stage(timings, "upscale"):
-            videos = upscale_outputs(native_videos, output_dir)
+        videos, upscale_report, rife_report = run_post_upscale(
+            args, comfyui, native_videos, output_dir, script_dir, installer, timings
+        )
         report = {
             "workflow": workflow.name,
             "image": image.name,
             "face_image": face_image.name if face_image is not None else None,
+            "scene_image": scene_image.name if scene_image is not None else None,
             "video": video.name,
             "normalized_video": str(video_target),
+            "render_fps": render_fps,
+            "steps": args.steps,
+            "lightx2v_strength": args.lightx2v_strength,
+            "sol_attn": use_sol_attn,
+            "sol_tau": args.sol_tau if use_sol_attn else None,
+            "sol_dense_blocks": args.sol_dense_blocks if use_sol_attn else None,
+            "fast_fp8": use_fast_fp8,
+            "disable_dynamic_vram": use_disable_dynamic_vram,
+            "bypass_chunk_ffn": use_bypass_chunk_ffn,
+            "scene_sam_builder": bool(scene_image is not None),
+            "rife_fps": float(args.rife_fps or 0.0) or None,
+            "rife_report": rife_report,
+            "upscale_preset": args.upscale_preset,
+            "upscale_report": upscale_report,
             "outputs": [path.name for path in videos],
             "timings_seconds": timings,
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -838,6 +1711,8 @@ def main():
         image_target.unlink(missing_ok=True)
         if face_target is not None:
             face_target.unlink(missing_ok=True)
+        if scene_target is not None:
+            scene_target.unlink(missing_ok=True)
         video_target.unlink(missing_ok=True)
 
 

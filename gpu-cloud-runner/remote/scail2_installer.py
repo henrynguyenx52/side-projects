@@ -62,10 +62,11 @@ MODEL_REPLACEMENTS = {
 SAGE_WHEEL_REPO = "pixeloven/SageAttention-Wheels"
 DOWNLOAD_WORKERS = 8
 HF_XET_WORKERS = 4
-ARIA2_CONNECTIONS = 8
+ARIA2_CONNECTIONS = 16
 ARIA2_MIN_SPLIT = "4M"
 OUTPUT_RESERVE_BYTES = 2 * 2**30
 PENDING_REQUIREMENTS = ".scail2-requirements-pending"
+DEFAULT_MODEL_CACHE_DIR = "/mnt/minimax-h3"
 
 PYTHON_CANDIDATES = (
     "/venv/main/bin/python",
@@ -302,6 +303,67 @@ def model_cached(destination):
     )
 
 
+def resolve_model_cache_dir(cache_dir=None):
+    """Return an existing directory for persistent model caching (e.g. Modal Volume), or None."""
+    if cache_dir is not None:
+        raw = cache_dir
+    else:
+        raw = (
+            os.environ.get("SCAIL2_MODEL_CACHE")
+            or os.environ.get("MINIMAX_H3_MODEL_CACHE")
+            or DEFAULT_MODEL_CACHE_DIR
+        )
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_dir() else None
+
+
+def _find_cached_model_in_cache(cache_dir, directory, name):
+    candidates = (
+        cache_dir / "scail2" / directory / name,
+        cache_dir / directory / name,
+        cache_dir / "models" / directory / name,
+        cache_dir / "ComfyUI" / "models" / directory / name,
+        cache_dir / name,
+    )
+    for candidate in candidates:
+        if model_cached(candidate):
+            return candidate
+    return None
+
+
+def _link_model(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink():
+        try:
+            if destination.resolve(strict=False) == source.resolve(strict=False):
+                return
+        except OSError:
+            pass
+        destination.unlink()
+    elif destination.exists():
+        return
+    destination.symlink_to(source)
+
+
+def resolve_model_locations(comfyui, directory, name, cache_dir=None):
+    """Resolve (download_target, comfy_destination, already_cached) for a model file."""
+    comfy_dest = comfyui / "models" / directory / name
+    if model_cached(comfy_dest):
+        if comfy_dest.is_symlink():
+            return comfy_dest.resolve(), comfy_dest, True
+        return comfy_dest, comfy_dest, True
+    if cache_dir is not None and cache_dir.is_dir():
+        existing = _find_cached_model_in_cache(cache_dir, directory, name)
+        if existing is not None:
+            _link_model(existing, comfy_dest)
+            return existing, comfy_dest, True
+        if os.access(cache_dir, os.W_OK):
+            return cache_dir / directory / name, comfy_dest, False
+    return comfy_dest, comfy_dest, False
+
+
 def model_remote_size(url):
     result = subprocess.run(
         ["curl", "-fsSIL", "--connect-timeout", "5", "--max-time", "15", url],
@@ -324,9 +386,10 @@ def model_remote_size(url):
     raise ValueError("Nguồn tải không trả dung lượng model")
 
 
-def check_model_disk_space(comfyui, models, output_dir):
+def check_model_disk_space(comfyui, models, output_dir, cache_dir=None):
     # Group by filesystem so model and output mounts are checked independently.
     required = {}
+    active_cache = resolve_model_cache_dir(cache_dir)
 
     def add(directory, size):
         directory.mkdir(parents=True, exist_ok=True)
@@ -338,11 +401,13 @@ def check_model_disk_space(comfyui, models, output_dir):
     if output_dir.stat().st_dev != (comfyui / "output").stat().st_dev:
         add(output_dir, OUTPUT_RESERVE_BYTES)
 
-    missing = [
-        (comfyui / "models" / directory / name, url)
-        for name, (directory, url) in models.items()
-        if not model_cached(comfyui / "models" / directory / name)
-    ]
+    missing = []
+    for name, (directory, url) in models.items():
+        target, _comfy_dest, cached = resolve_model_locations(
+            comfyui, directory, name, cache_dir=active_cache
+        )
+        if not cached:
+            missing.append((target, url))
 
     def bytes_remaining(item):
         destination, url = item
@@ -522,38 +587,39 @@ def _stage_allocated_bytes(destination):
     return total
 
 
-def _measure_pending_download_bytes(comfyui, pending_names, models):
+def _measure_pending_download_bytes(pending_targets):
     total = 0
-    for name in pending_names:
-        directory, _url = models[name]
-        parent = comfyui / "models" / directory
-        destination = parent / name
+    for destination in pending_targets:
         if destination.is_file():
             total += destination.stat().st_size
             continue
-        partial = parent / f"{name}.part"
+        partial = destination.parent / f"{destination.name}.part"
         if partial.is_file():
             total += _file_allocated_bytes(partial)
         total += _stage_allocated_bytes(destination)
     return total
 
 
-def download_models(comfyui, models, expected_bytes=0):
+def download_models(comfyui, models, expected_bytes=0, cache_dir=None):
     total = len(models)
     completed = 0
-    pending_names = [
-        name for name, (directory, _url) in models.items()
-        if not model_cached(comfyui / "models" / directory / name)
+    active_cache = resolve_model_cache_dir(cache_dir)
+    resolved = {
+        name: resolve_model_locations(comfyui, directory, name, cache_dir=active_cache)
+        for name, (directory, _url) in models.items()
+    }
+    pending_targets = [
+        target for target, _comfy_dest, cached in resolved.values() if not cached
     ]
     stop_monitor = threading.Event()
 
     def monitor_progress():
         started = time.monotonic()
-        last_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+        last_bytes = _measure_pending_download_bytes(pending_targets)
         last_time = started
         while not stop_monitor.wait(5.0):
             now_time = time.monotonic()
-            now_bytes = _measure_pending_download_bytes(comfyui, pending_names, models)
+            now_bytes = _measure_pending_download_bytes(pending_targets)
             dt = max(0.1, now_time - last_time)
             elapsed = max(0.1, now_time - started)
             inst_mb_s = max(0.0, (now_bytes - last_bytes) / dt / (1024 * 1024))
@@ -576,15 +642,26 @@ def download_models(comfyui, models, expected_bytes=0):
     def install_model(item):
         nonlocal completed
         name, (directory, url) = item
-        destination = comfyui / "models" / directory / name
-        state = download(url, destination)
+        target, comfy_dest, cached = resolved[name]
+        if cached and target != comfy_dest:
+            print(f"Đã có trên volume, dùng luôn: {target} ({target.stat().st_size / 2**30:.2f} GiB)", flush=True)
+            state = "volume_cached"
+        else:
+            state = download(url, target)
+            if target != comfy_dest:
+                _link_model(target, comfy_dest)
         with _PROGRESS_LOCK:
             completed += 1
             done_count = completed
         emit_progress(22 + round(done_count / max(total, 1) * 68), f"Model {done_count}/{total}: {name}")
         return {
-            "name": name, "directory": directory, "path": str(destination),
-            "bytes": destination.stat().st_size, "state": state, "url": url,
+            "name": name,
+            "directory": directory,
+            "path": str(comfy_dest),
+            "cache_path": str(target) if target != comfy_dest else None,
+            "bytes": target.stat().st_size,
+            "state": state,
+            "url": url,
         }
 
     # Start the main checkpoint immediately so smaller files can finish alongside it.
@@ -599,7 +676,7 @@ def download_models(comfyui, models, expected_bytes=0):
     else:
         downloader = "curl"
     print(f"Tải song song {total} model SCAIL2 ({workers} file đồng thời · {downloader})", flush=True)
-    monitor_thread = threading.Thread(target=monitor_progress, daemon=True) if pending_names else None
+    monitor_thread = threading.Thread(target=monitor_progress, daemon=True) if pending_targets else None
     if monitor_thread is not None:
         monitor_thread.start()
     try:

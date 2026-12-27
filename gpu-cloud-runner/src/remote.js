@@ -29,6 +29,7 @@ export function expandCommand(template, context) {
     input_dir: shellQuote(context.inputDir),
     output_dir: shellQuote(context.outputDir),
     images: (context.images || []).map(shellQuote).join(' '),
+    scene_image: context.sceneImage ? shellQuote(context.sceneImage) : '',
     videos: (context.videos || []).map(shellQuote).join(' '),
     audios: (context.audios || []).map(shellQuote).join(' '),
     prompt: shellQuote(context.prompt || ''),
@@ -37,7 +38,7 @@ export function expandCommand(template, context) {
     workflow: shellQuote(context.workflow || ''),
   };
 
-  return template.replace(/\{(input_dir|output_dir|images|videos|audios|prompt|prop|runner|workflow)\}/g, (_, key) => replacements[key]);
+  return template.replace(/\{(input_dir|output_dir|images|scene_image|videos|audios|prompt|prop|runner|workflow)\}/g, (_, key) => replacements[key]);
 }
 
 export function validateRemoteBase(remoteBase) {

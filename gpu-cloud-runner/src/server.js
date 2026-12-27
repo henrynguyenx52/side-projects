@@ -43,6 +43,7 @@ const aigcProfiles = new Map([
 ]);
 const scail2InstallerPath = path.join(rootDir, 'remote', 'scail2_installer.py');
 const scail2PipelinePath = path.join(rootDir, 'remote', 'scail2_pipeline.py');
+const rifeInterpolatePath = path.join(rootDir, 'remote', 'rife_interpolate.py');
 const scail2WorkflowFilename = '22_v4.6_full_15s_fast_low_memory.json';
 const scail2WorkflowPath = resolveScail2Workflow(scail2WorkflowFilename);
 const scail2ExtendedWorkflowFilename = 'SCAIL2_V52_4090_20S.json';
@@ -50,7 +51,8 @@ const scail2V53WorkflowFilename = 'SCAIL2_V53_4090_20S.json';
 const scail2FullWorkflowFilename = '22_v4.6_full_15s_fast.json';
 const scail2FullWorkflowPath = resolveScail2Workflow(scail2FullWorkflowFilename);
 const scail2FullPipelinePath = path.join(rootDir, 'remote', 'scail2_full_pipeline.py');
-const scail2RunPresets = ['scail2_run', 'scail2_run_20s', 'scail2_run_v53', 'scail2_full'];
+const scail2V53Presets = ['scail2_run_v53', 'scail2_run_v53_fast'];
+const scail2RunPresets = ['scail2_run', 'scail2_run_20s', ...scail2V53Presets, 'scail2_full'];
 const scail2InstallPresets = ['scail2_install', 'scail2_full_install'];
 const minimaxH3InstallerPath = path.join(rootDir, 'remote', 'minimax_h3_installer.py');
 const minimaxH3PipelinePath = path.join(rootDir, 'remote', 'minimax_h3_pipeline.py');
@@ -534,7 +536,7 @@ function localJobOutputDir(id) {
   return path.join(outputRoot, id.slice(0, 'dd-mm-yyyy'.length), id);
 }
 
-function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false, commandTemplate, prompt, prop = '', files, imageTempNames, audioTempNames = new Set(), removeBackground }) {
+function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false, commandTemplate, prompt, prop = '', files, imageTempNames, sceneImageTempNames = new Set(), audioTempNames = new Set(), removeBackground }) {
   if (cloudCancellations.has(cloudKey(ssh))) {
     throw new Error('GPU cloud đang hủy job. Hãy chờ quá trình hủy hoàn tất.');
   }
@@ -560,6 +562,7 @@ function createJobRecord({ ssh, remoteBase, preset, cleanAigc, skipSetup = false
     files,
     backgroundImages: selectBackgroundImages(removeBackground, files.filter(file => imageTempNames.has(file.filename))),
     imageTempNames,
+    sceneImageTempNames,
     audioTempNames,
     activeChild: null,
     wakeCancel: null,
@@ -829,8 +832,8 @@ app.post('/api/v1/video/generations', async (req, res) => {
   }
 });
 
-app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: 'videos', maxCount: 10 }, { name: 'audios', maxCount: 3 }]), async (req, res) => {
-  const uploaded = [...(req.files?.images || []), ...(req.files?.videos || []), ...(req.files?.audios || [])];
+app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: 'sceneImage', maxCount: 1 }, { name: 'videos', maxCount: 10 }, { name: 'audios', maxCount: 3 }]), async (req, res) => {
+  const uploaded = [...(req.files?.images || []), ...(req.files?.sceneImage || []), ...(req.files?.videos || []), ...(req.files?.audios || [])];
   try {
     const savedConfig = await loadRunnerConfig();
     const sshCommand = resolveSshCommandText(req.body, savedConfig);
@@ -900,7 +903,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     if (isFaceFusion && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length < 1 || (req.files?.images || []).length > 3 || req.files?.audios?.length)) {
       throw new Error('FaceFusion HyperSwap 256 cần 1–10 video và 1–3 ảnh chân dung nguồn');
     }
-    if (preset === 'scail2_run_v53') {
+    if (scail2V53Presets.includes(preset)) {
       const imageCount = (req.files?.images || []).length;
       if (imageCount < 1 || imageCount > 2) {
         throw new Error('SCAIL2 v5.3 cần 1 hoặc 2 ảnh reference (1: Toàn thân, 2: Cận cảnh mặt)');
@@ -909,6 +912,9 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       throw new Error('Run SCAIL2 cần đúng 1 ảnh reference');
     }
     if (scail2RunPresets.includes(preset) && (req.files?.videos || []).length !== 1) throw new Error('Run SCAIL2 cần đúng 1 video driving');
+    if (!scail2RunPresets.includes(preset) && preset !== 'custom' && (req.files?.sceneImage || []).length) {
+      throw new Error('Ảnh background (scene_image) chỉ hỗ trợ cho SCAIL2 hoặc Custom command');
+    }
     if (isMiniMaxSwap && ((req.files?.images || []).length < 1 || (req.files?.images || []).length > 9)) {
       throw new Error('MiniMax H3 Character Swap cần từ 1 đến 9 ảnh nhân vật (<Picture 1>..9)');
     }
@@ -952,6 +958,7 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
       files: uploaded,
       removeBackground: req.body.removeBackground,
       imageTempNames: new Set((req.files?.images || []).map((file) => file.filename)),
+      sceneImageTempNames: new Set((req.files?.sceneImage || []).map((file) => file.filename)),
       audioTempNames: new Set((req.files?.audios || []).map((file) => file.filename)),
     });
     res.status(202).json({ job: publicJob(job) });
@@ -1011,7 +1018,7 @@ async function runJob(job) {
       if (job.cancelled) return;
     }
     const scail2Full = ['scail2_full', 'scail2_full_install'].includes(job.preset);
-    const lowWorkflowFilename = job.preset === 'scail2_run_v53'
+    const lowWorkflowFilename = scail2V53Presets.includes(job.preset)
       ? scail2V53WorkflowFilename
       : job.preset === 'scail2_run_20s'
         ? scail2ExtendedWorkflowFilename
@@ -1074,6 +1081,7 @@ async function runJob(job) {
     if (job.cancelled) return;
     const usedNames = new Set();
     const images = [];
+    const sceneImages = [];
     const videos = [];
     const audios = [];
     let runner = '';
@@ -1097,7 +1105,12 @@ async function runJob(job) {
       log(job, `Upload pipeline, installer và workflow ${lowWorkflowFilename} bằng native SCP`);
       await uploadToJob(scail2PipelinePath, runner);
       await uploadToJob(scail2InstallerPath, `${job.remoteJobDir}/scail2_installer.py`);
+      await uploadToJob(rifeInterpolatePath, `${job.remoteJobDir}/rife_interpolate.py`);
       await uploadToJob(lowWorkflowPath, workflow);
+      await uploadToJob(relayvsrUpscalePipelinePath, `${job.remoteJobDir}/relayvsr_upscale_pipeline.py`);
+      await uploadToJob(rtxVsrUpscalePipelinePath, `${job.remoteJobDir}/rtx_vsr_upscale_pipeline.py`);
+      await uploadToJob(minimaxH3InstallerPath, `${job.remoteJobDir}/minimax_h3_installer.py`);
+      await uploadToJob(minimaxH3PipelinePath, `${job.remoteJobDir}/minimax_h3_pipeline.py`);
     } else if (scail2Full) {
       runner = `${job.remoteJobDir}/scail2_full_pipeline.py`;
       workflow = `${job.remoteJobDir}/${scail2FullWorkflowFilename}`;
@@ -1179,6 +1192,7 @@ async function runJob(job) {
       log(job, `Native SCP upload ${file.originalname} (${(file.size / 1024 / 1024).toFixed(1)} MB)`);
       await uploadToJob(file.processedPath ?? file.path, remotePath);
       if (job.imageTempNames.has(file.filename)) images.push(remotePath);
+      else if (job.sceneImageTempNames?.has(file.filename)) sceneImages.push(remotePath);
       else if (job.audioTempNames?.has(file.filename)) audios.push(remotePath);
       else videos.push(remotePath);
     }
@@ -1191,7 +1205,7 @@ async function runJob(job) {
     }
     const command = standaloneCleaner
       ? `${cleanerCommand} --profile ${shellQuote(aigcProfile)} --inputs ${videos.map(shellQuote).join(' ')}`
-      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, videos, audios, prompt: job.prompt, prop: job.prop, runner, workflow });
+      : expandCommand(job.commandTemplate, { inputDir, outputDir, images, sceneImage: sceneImages[0] || '', videos, audios, prompt: job.prompt, prop: job.prop, runner, workflow });
     if (job.cancelled) return;
     const remoteStartedAt = performance.now();
     setStatus(job, standaloneCleaner ? 'cleaning' : 'running');
@@ -1266,6 +1280,7 @@ async function runJob(job) {
     job.files = [];
     job.backgroundImages = [];
     job.imageTempNames = new Set();
+    job.sceneImageTempNames = new Set();
   }
 }
 

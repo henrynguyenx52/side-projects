@@ -442,6 +442,52 @@ class Scail2InstallerTest(unittest.TestCase):
             models = INSTALLER.workflow_models(workflow)
             self.assertEqual(set(models), set(INSTALLER.MODEL_SPECS.keys()))
 
+    def test_reuses_models_from_persistent_volume_cache_via_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            volume = root / "volume"
+            cached_file = volume / "diffusion_models" / "wan.safetensors"
+            cached_file.parent.mkdir(parents=True)
+            cached_file.write_bytes(b"x" * (2 * 2**20))
+            out = root / "out"
+            out.mkdir()
+
+            models = {
+                "wan.safetensors": ("diffusion_models", "https://example.invalid/wan"),
+                "vae.safetensors": ("vae", "https://example.invalid/vae"),
+            }
+
+            with patch.object(INSTALLER, "model_remote_size", return_value=3 * 2**20) as remote_size, patch.object(
+                INSTALLER.shutil, "disk_usage"
+            ) as disk:
+                disk.return_value.free = INSTALLER.OUTPUT_RESERVE_BYTES + 10 * 2**20
+                remaining = INSTALLER.check_model_disk_space(comfy, models, out, cache_dir=str(volume))
+            self.assertEqual(remaining, 3 * 2**20)
+            remote_size.assert_called_once_with("https://example.invalid/vae")
+            comfy_wan = comfy / "models" / "diffusion_models" / "wan.safetensors"
+            self.assertTrue(comfy_wan.is_symlink())
+            self.assertEqual(comfy_wan.resolve(), cached_file.resolve())
+
+            downloaded_targets = []
+
+            def fake_download(_url, destination):
+                downloaded_targets.append(destination)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"y" * (2 * 2**20))
+                return "downloaded"
+
+            with patch.object(INSTALLER, "download", side_effect=fake_download):
+                results = INSTALLER.download_models(comfy, models, cache_dir=str(volume))
+
+            by_name = {item["name"]: item for item in results}
+            self.assertEqual(by_name["wan.safetensors"]["state"], "volume_cached")
+            self.assertEqual(by_name["vae.safetensors"]["state"], "downloaded")
+            self.assertEqual(downloaded_targets, [volume / "vae" / "vae.safetensors"])
+            comfy_vae = comfy / "models" / "vae" / "vae.safetensors"
+            self.assertTrue(comfy_vae.is_symlink())
+            self.assertEqual(comfy_vae.resolve(), (volume / "vae" / "vae.safetensors").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
