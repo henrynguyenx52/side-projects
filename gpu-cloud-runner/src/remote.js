@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 
 export function shellQuote(value) {
@@ -39,6 +40,12 @@ export function expandCommand(template, context) {
   };
 
   return template.replace(/\{(input_dir|output_dir|images|scene_image|videos|audios|prompt|prop|runner|workflow)\}/g, (_, key) => replacements[key]);
+}
+
+export function stripSceneImageFlag(template) {
+  return String(template || '')
+    .replace(/\s+--scene-image(?:\s+|=)(?:\{scene_image\}|'[^']*'|"[^"]*"|\S+)/g, '')
+    .trim();
 }
 
 export function validateRemoteBase(remoteBase) {
@@ -190,8 +197,6 @@ const VIDEO_API_MODELS = {
   minimax_h3_codecopsd_extra: { preset: 'minimax_h3_codecopsd_extra', task: 'ref2va', turbo: false, codecopsdExtra: true, modelId: 'minimax-h3-codecopsd-extra' },
   'minimax-h3-codecopsd-extra-fp16': { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd-extra-fp16' },
   minimax_h3_codecopsd_extra_fp16: { preset: 'minimax_h3_codecopsd_extra_fp16', task: 'ref2va', turbo: false, codecopsdExtra: true, fp16Vae: true, solDenseBlocks: '0,1,47,48,49', modelId: 'minimax-h3-codecopsd_extra_fp16' },
-  'minimax-h3-codecopsd-motion-transfer': { preset: 'minimax_h3_codecopsd_motion_transfer', task: 'ref2va', turbo: false, codecopsdExtra: true, removeVideoBg: true, dropRate: 75, keepVideoAudio: true, modelId: 'minimax-h3-codecopsd-motion-transfer' },
-  minimax_h3_codecopsd_motion_transfer: { preset: 'minimax_h3_codecopsd_motion_transfer', task: 'ref2va', turbo: false, codecopsdExtra: true, removeVideoBg: true, dropRate: 75, keepVideoAudio: true, modelId: 'minimax-h3-codecopsd-motion-transfer' },
   'minimax-h3-ref2va-8step-sol-fp16': { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
   minimax_h3_ref2va_8step_sol_fp16: { preset: 'minimax_h3_ref2va_8step_sol_fp16', task: 'ref2va', turbo: false, sharp8Step: true, modelId: 'minimax-h3-ref2va-8step-sol-fp16' },
 };
@@ -224,7 +229,6 @@ export function buildMiniMaxH3CommandTemplate({
   gpuVideoEncode = true,
   generateAudio = true,
   keepVideoAudio = false,
-  removeVideoBg = false,
   facefusionHyperswap = false,
   precision = 'auto',
   ref2vaModel = 'base',
@@ -301,7 +305,6 @@ export function buildMiniMaxH3CommandTemplate({
       }
       if (!gpuVideoEncode) parts.push('--no-gpu-encode');
       if (!generateAudio) parts.push('--no-audio');
-      if (removeVideoBg) parts.push('--remove-video-bg');
       if (facefusionHyperswap) parts.push('--facefusion-hyperswap');
     } else {
       parts.push(`--ref-size ${cleanRefSize}`);
@@ -453,9 +456,23 @@ export function buildDetachedTailCommand({ logFile, byteOffset = 0 }) {
   return `tail -c +${startByte} ${shellQuote(logFile)} 2>/dev/null || true`;
 }
 
+export function buildSshControlPath(config) {
+  const key = `${config?.username || ''}@${config?.host || ''}:${config?.port || 22}:${config?.identityPath || ''}`;
+  const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 12);
+  return path.posix.join('/tmp', `gcr-ssh-${hash}.sock`);
+}
+
+export function buildTarUploadRemoteCommand(remoteJobDir, inputDir, outputDir) {
+  return [
+    `rm -rf ${shellQuote(inputDir)} ${shellQuote(outputDir)}`,
+    `mkdir -p ${shellQuote(remoteJobDir)} ${shellQuote(inputDir)} ${shellQuote(outputDir)}`,
+    `tar -xf - -C ${shellQuote(remoteJobDir)}`,
+  ].join(' && ');
+}
+
 export function isTransientSshFailure(code, stderr = '') {
   if (code === 255) return true;
-  return /connection reset|broken pipe|operation timed out|connection timed out|network is unreachable|no route to host|kex_exchange_identification|connection closed/i.test(String(stderr || ''));
+  return /connection reset|broken pipe|operation timed out|connection timed out|network is unreachable|no route to host|kex_exchange_identification|connection closed|controlsocket|mux_client|muxserver/i.test(String(stderr || ''));
 }
 
 const VIDEO_OUTPUT_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi']);

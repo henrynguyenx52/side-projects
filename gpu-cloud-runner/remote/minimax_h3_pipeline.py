@@ -2,7 +2,6 @@
 """Run MiniMax H3 FL2VA / I2VA / T2VA on ComfyUI with SageAttention and memory optimizations."""
 
 import argparse
-import gc
 import http.client
 import json
 import math
@@ -45,7 +44,6 @@ DEFAULT_SHARP_SOL_DENSE_BLOCKS = "0, 1, 48, 49"
 DEFAULT_TURBO_STEPS = DEFAULT_FL2V_TURBO_STEPS
 DEFAULT_SHIFT_VIDEO = 12.0
 DEFAULT_SHIFT_AUDIO = 3.0
-DEFAULT_VIDEO_BG_RGB = (235, 235, 235)
 CODECOPSD_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 CODECOPSD_SIZE_MODE_MAP = {
     "adjusted": "Adjusted (CodecOPSD)",
@@ -1320,26 +1318,16 @@ def parse_codecopsd_stage_logs(comfy_log):
     return summary
 
 
-def trim_ref_video(source_video, dest_video, *, start_seconds, duration_seconds, max_long_edge=0):
+def trim_ref_video(source_video, dest_video, *, start_seconds, duration_seconds):
     """Trim a reference video from start_seconds for duration_seconds at 24 fps CFR."""
-    filters = [f"fps={FPS}"]
-    if max_long_edge and int(max_long_edge) > 0:
-        cap = int(max_long_edge)
-        filters.append(
-            f"scale=w='min({cap},iw)':h='min({cap},ih)':"
-            "force_original_aspect_ratio=decrease:force_divisible_by=2"
-        )
-    filters.append("setsar=1")
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning"]
-    if float(start_seconds or 0.0) > 0.0:
-        cmd += ["-ss", f"{float(start_seconds):.6f}"]
-    if float(duration_seconds or 0.0) > 0.0:
-        cmd += ["-t", f"{float(duration_seconds):.6f}"]
-    cmd += [
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{float(start_seconds):.6f}",
+        "-t", f"{float(duration_seconds):.6f}",
         "-i", str(source_video),
         "-map", "0:v:0",
         "-map", "0:a?",
-        "-vf", ",".join(filters),
+        "-vf", f"fps={FPS},setsar=1",
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "12",
@@ -1350,230 +1338,6 @@ def trim_ref_video(source_video, dest_video, *, start_seconds, duration_seconds,
         str(dest_video),
     ]
     subprocess.run(cmd, check=True)
-
-
-def parse_rgb_color(raw, default=DEFAULT_VIDEO_BG_RGB):
-    """Parse an 'R,G,B' string (0..255) into a 3-tuple of ints."""
-    if raw is None or not str(raw).strip():
-        return tuple(default)
-    parts = [part.strip() for part in str(raw).split(",")]
-    if len(parts) != 3:
-        raise ValueError(f"--video-bg-color phải có dạng R,G,B (ví dụ 235,235,235), nhận: {raw}")
-    values = []
-    for part in parts:
-        try:
-            num = int(part)
-        except ValueError as error:
-            raise ValueError(f"--video-bg-color phải là số nguyên 0–255, nhận: {raw}") from error
-        if not 0 <= num <= 255:
-            raise ValueError(f"--video-bg-color phải nằm trong 0–255, nhận: {raw}")
-        values.append(num)
-    return tuple(values)
-
-
-def probe_video_stream(video_path):
-    """Return (width, height, has_audio) for a video file using ffprobe."""
-    probe = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "stream=codec_type,width,height",
-            "-of", "json",
-            str(video_path),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    payload = json.loads(probe.stdout or "{}")
-    streams = payload.get("streams") or []
-    video_stream = next((item for item in streams if item.get("codec_type") == "video"), None)
-    if not video_stream or not video_stream.get("width") or not video_stream.get("height"):
-        raise RuntimeError(f"Không đọc được kích thước video từ {video_path}")
-    has_audio = any(item.get("codec_type") == "audio" for item in streams)
-    return int(video_stream["width"]), int(video_stream["height"]), has_audio
-
-
-def resolve_rvm_hub_dir(comfyui=None):
-    """Choose a persistent torch.hub cache directory for RobustVideoMatting weights."""
-    raw_cache = os.environ.get("MINIMAX_H3_MODEL_CACHE") or "/mnt/minimax-h3"
-    if raw_cache:
-        candidate = Path(raw_cache)
-        if candidate.is_dir() and os.access(candidate, os.W_OK):
-            return candidate / ".torch-hub-cache"
-    if comfyui is not None:
-        return Path(comfyui).resolve().parent / ".torch-hub-cache"
-    return Path.home() / ".cache" / "torch" / "hub"
-
-
-def remove_ref_video_background(
-    source_video,
-    dest_video,
-    *,
-    bg_rgb=DEFAULT_VIDEO_BG_RGB,
-    start_seconds=0.0,
-    duration_seconds=0.0,
-    comfyui=None,
-    max_long_edge=1280,
-):
-    """Strip driving video background with RVM MobileNetV3 onto a solid neutral backdrop, preserving audio."""
-    import numpy as np
-    import torch
-
-    source_video = Path(source_video)
-    dest_video = Path(dest_video)
-    dest_video.parent.mkdir(parents=True, exist_ok=True)
-    trimmed_path = dest_video.with_name(f"{dest_video.stem}.rvm_src.mp4")
-    started = time.monotonic()
-
-    trim_ref_video(
-        source_video,
-        trimmed_path,
-        start_seconds=start_seconds,
-        duration_seconds=duration_seconds,
-        max_long_edge=max_long_edge,
-    )
-
-    model = None
-    decoder = None
-    encoder = None
-    try:
-        width, height, has_audio = probe_video_stream(trimmed_path)
-        frame_bytes = width * height * 3
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-        hub_dir = resolve_rvm_hub_dir(comfyui=comfyui)
-        try:
-            hub_dir.mkdir(parents=True, exist_ok=True)
-            torch.hub.set_dir(str(hub_dir))
-        except OSError:
-            pass
-
-        print(
-            f"Tách nền video tham chiếu bằng RVM MobileNetV3 ({width}x{height}, nền RGB={bg_rgb}, device={device})…",
-            flush=True,
-        )
-        model = torch.hub.load(
-            "PeterL1n/RobustVideoMatting",
-            "mobilenetv3",
-            pretrained=True,
-            trust_repo=True,
-        ).eval().to(device)
-
-        bg_tensor = torch.tensor(
-            [channel / 255.0 for channel in bg_rgb],
-            device=device,
-            dtype=torch.float32,
-        ).view(1, 3, 1, 1)
-        downsample_ratio = min(512.0 / max(width, height), 1.0)
-        recurrent = [None] * 4
-
-        decode_cmd = [
-            "ffmpeg", "-v", "error",
-            "-i", str(trimmed_path),
-            "-f", "rawvideo",
-            "-pix_fmt", "rgb24",
-            "pipe:1",
-        ]
-        encode_cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "rgb24",
-            "-s", f"{width}x{height}",
-            "-r", str(FPS),
-            "-i", "pipe:0",
-            "-i", str(trimmed_path),
-            "-map", "0:v:0",
-            "-map", "1:a?",
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "14",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
-            "-shortest",
-            "-movflags", "+faststart",
-            str(dest_video),
-        ]
-
-        decoder = subprocess.Popen(decode_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        encoder = subprocess.Popen(encode_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert decoder.stdout is not None and encoder.stdin is not None
-
-        frame_count = 0
-        with torch.inference_mode():
-            while True:
-                raw = decoder.stdout.read(frame_bytes)
-                if not raw or len(raw) < frame_bytes:
-                    break
-                rgb = np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
-                source = (
-                    torch.from_numpy(np.ascontiguousarray(rgb))
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
-                    .to(device=device, dtype=torch.float32)
-                    .div_(255.0)
-                )
-                foreground, alpha, *recurrent = model(source, *recurrent, downsample_ratio)
-                composition = foreground * alpha + bg_tensor * (1.0 - alpha)
-                out_rgb = (
-                    composition[0]
-                    .clamp_(0.0, 1.0)
-                    .mul_(255.0)
-                    .byte()
-                    .cpu()
-                    .permute(1, 2, 0)
-                    .numpy()
-                )
-                encoder.stdin.write(out_rgb.tobytes())
-                frame_count += 1
-                if frame_count % 72 == 0:
-                    print(f"RVM tách nền video: {frame_count} frame…", flush=True)
-
-        encoder.stdin.close()
-        encoder.stdin = None
-        dec_err = decoder.stderr.read().decode("utf-8", errors="replace") if decoder.stderr else ""
-        enc_err = encoder.stderr.read().decode("utf-8", errors="replace") if encoder.stderr else ""
-        dec_code = decoder.wait()
-        enc_code = encoder.wait()
-        if dec_code != 0:
-            raise RuntimeError(f"FFmpeg decode lỗi khi chạy RVM (exit {dec_code}): {dec_err.strip()}")
-        if enc_code != 0:
-            raise RuntimeError(f"FFmpeg encode lỗi sau khi chạy RVM (exit {enc_code}): {enc_err.strip()}")
-        if frame_count == 0 or not dest_video.is_file() or dest_video.stat().st_size == 0:
-            raise RuntimeError(f"RVM không tạo được video tách nền hợp lệ: {dest_video}")
-
-        elapsed = max(time.monotonic() - started, 1e-6)
-        print(
-            f"Hoàn tất tách nền RVM: {source_video.name} → {frame_count} frame ({width}x{height}) trong {elapsed:.1f}s ({frame_count / elapsed:.1f} fps)",
-            flush=True,
-        )
-        return {
-            "source": source_video.name,
-            "output": dest_video.name,
-            "frames": frame_count,
-            "width": width,
-            "height": height,
-            "bg_rgb": list(bg_rgb),
-            "audio": has_audio,
-            "elapsed_seconds": round(elapsed, 3),
-            "processing_fps": round(frame_count / elapsed, 2),
-        }
-    finally:
-        if decoder is not None and decoder.poll() is None:
-            decoder.kill()
-            decoder.wait()
-        if encoder is not None:
-            if encoder.stdin is not None and not encoder.stdin.closed:
-                encoder.stdin.close()
-            if encoder.poll() is None:
-                encoder.kill()
-                encoder.wait()
-        trimmed_path.unlink(missing_ok=True)
-        del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
 
 def find_outputs(comfyui, relative_output_dir):
@@ -1613,8 +1377,6 @@ def parse_args():
     parser.add_argument("--no-gpu-encode", action="store_true")
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--keep-video-audio", action="store_true")
-    parser.add_argument("--remove-video-bg", action="store_true")
-    parser.add_argument("--video-bg-color", default="235,235,235")
     parser.add_argument("--pinned-memory", action="store_true")
     parser.add_argument("--realism-lora", type=float, default=0.0)
     parser.add_argument("--shift-video", type=float, default=DEFAULT_SHIFT_VIDEO)
@@ -1718,11 +1480,6 @@ def main():
         raise RuntimeError("--start chỉ dùng khi có video tham chiếu (--videos)")
     if args.keep_video_audio and not video_paths:
         raise RuntimeError("--keep-video-audio chỉ dùng khi có video tham chiếu (--videos)")
-    if args.remove_video_bg and args.task != "ref2va":
-        raise RuntimeError("--remove-video-bg chỉ hỗ trợ --task ref2va")
-    if args.remove_video_bg and not video_paths:
-        raise RuntimeError("--remove-video-bg cần ít nhất 1 video tham chiếu (--videos)")
-    video_bg_rgb = parse_rgb_color(args.video_bg_color) if args.remove_video_bg else None
 
     realism_strength = float(args.realism_lora or 0.0)
     if not 0.0 <= realism_strength <= 2.0:
@@ -1818,7 +1575,6 @@ def main():
     ref_image_names = []
     ref_video_names = []
     ref_audio_names = []
-    video_bg_removal = []
     if args.task == "fl2va":
         if len(image_paths) >= 1:
             target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-first{image_paths[0].suffix.lower() or '.png'}"
@@ -1836,37 +1592,20 @@ def main():
             shutil.copy2(path, target)
             copied_inputs.append(target)
             ref_image_names.append(target.name)
-        if args.remove_video_bg:
-            emit_progress(42, f"Tách nền {len(video_paths)} video tham chiếu bằng RVM MobileNetV3")
-            with installer.record_stage(timings, "remove_video_bg"):
-                for idx, path in enumerate(video_paths):
-                    target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}-nobg.mp4"
-                    stats = remove_ref_video_background(
-                        path,
-                        target,
-                        bg_rgb=video_bg_rgb,
-                        start_seconds=start_seconds,
-                        duration_seconds=length / FPS,
-                        comfyui=comfyui,
-                    )
-                    video_bg_removal.append(stats)
-                    copied_inputs.append(target)
-                    ref_video_names.append(target.name)
-        else:
-            for idx, path in enumerate(video_paths):
-                if start_seconds > 0.0:
-                    target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}.mp4"
-                    trim_ref_video(
-                        path,
-                        target,
-                        start_seconds=start_seconds,
-                        duration_seconds=length / FPS,
-                    )
-                else:
-                    target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}{path.suffix.lower() or '.mp4'}"
-                    shutil.copy2(path, target)
-                copied_inputs.append(target)
-                ref_video_names.append(target.name)
+        for idx, path in enumerate(video_paths):
+            if start_seconds > 0.0:
+                target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}.mp4"
+                trim_ref_video(
+                    path,
+                    target,
+                    start_seconds=start_seconds,
+                    duration_seconds=length / FPS,
+                )
+            else:
+                target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-video{idx}{path.suffix.lower() or '.mp4'}"
+                shutil.copy2(path, target)
+            copied_inputs.append(target)
+            ref_video_names.append(target.name)
         for idx, path in enumerate(audio_paths):
             target = comfy_input_root / f"gpu-cloud-runner-{job_tag}-audio{idx}{path.suffix.lower() or '.wav'}"
             shutil.copy2(path, target)
@@ -1874,14 +1613,11 @@ def main():
             ref_audio_names.append(target.name)
 
     relative_output = Path("gpu-cloud-runner") / job_tag
-    if codecopsd_extra and args.remove_video_bg:
-        mode_tag = "CODECOPSD_MOTION_TRANSFER_FP16" if codecopsd_fp16_vae else "CODECOPSD_MOTION_TRANSFER"
-    elif codecopsd_extra:
-        mode_tag = "CODECOPSD_EXTRA_FP16" if codecopsd_fp16_vae else "CODECOPSD_EXTRA"
-    elif sharp_8step:
-        mode_tag = "SHARP_8STEP"
-    else:
-        mode_tag = "TURBO" if use_turbo else "STD"
+    mode_tag = (
+        ("CODECOPSD_EXTRA_FP16" if codecopsd_fp16_vae else "CODECOPSD_EXTRA")
+        if codecopsd_extra
+        else ("SHARP_8STEP" if sharp_8step else ("TURBO" if use_turbo else "STD"))
+    )
     task_tag = args.task.upper()
     api_prompt = build_api_prompt(
         precision=precision,
@@ -2092,11 +1828,7 @@ def main():
             "task": args.task,
             "setup_skipped": skip_setup,
             "preset_mode": (
-                (
-                    ("codecopsd_motion_transfer_fp16" if codecopsd_fp16_vae else "codecopsd_motion_transfer")
-                    if args.remove_video_bg
-                    else ("codecopsd_extra_fp16" if codecopsd_fp16_vae else "codecopsd_extra")
-                )
+                ("codecopsd_extra_fp16" if codecopsd_fp16_vae else "codecopsd_extra")
                 if codecopsd_extra
                 else ("sharp_8step" if sharp_8step else ("turbo" if use_turbo else "standard"))
             ),
@@ -2133,8 +1865,6 @@ def main():
             "ref_images": [p.name for p in image_paths] if args.task == "ref2va" else [],
             "ref_videos": [p.name for p in video_paths] if args.task == "ref2va" else [],
             "ref_video_start_seconds": start_seconds if args.task == "ref2va" and video_paths else 0.0,
-            "remove_video_bg": bool(args.remove_video_bg),
-            "video_bg_removal": video_bg_removal if args.task == "ref2va" and args.remove_video_bg else [],
             "ref_audios": [p.name for p in audio_paths] if args.task == "ref2va" else [],
             "guide_first": bool(args.guide_first) if args.task == "ref2va" else False,
             "upscale_preset": args.upscale_preset,

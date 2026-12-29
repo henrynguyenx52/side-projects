@@ -307,7 +307,10 @@ class Scail2InstallerTest(unittest.TestCase):
             def fake_pip(_python, *args, **_kwargs):
                 recorded.append(args)
                 c_idx = args.index("-c")
-                self.assertIn("torch==2.6.0+cu124", Path(args[c_idx + 1]).read_text(encoding="utf-8"))
+                constraints_text = Path(args[c_idx + 1]).read_text(encoding="utf-8")
+                self.assertIn("torch==2.6.0+cu124", constraints_text)
+                self.assertIn("numpy<2.6", constraints_text)
+                self.assertIn("numba>=0.64", constraints_text)
 
             with patch.object(INSTALLER, "comfy_executable", return_value=""), patch.object(
                 INSTALLER, "_torch_constraint_lines", return_value=["torch==2.6.0+cu124"]

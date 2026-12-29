@@ -140,8 +140,8 @@
               <option value="scail2_run_20s">SCAIL2 v5.2 (RTX 4090 · 24GB FP8) · tối đa 20 giây</option>
               <option value="scail2_run_v53">SCAIL2 v5.3 (RTX 4090 · 2 ảnh toàn thân + cận mặt · Context) · tối đa 20
                 giây</option>
-              <option value="scail2_run_v53_fast">SCAIL2 v5.3 Fast (24fps + 4 steps + Sol-Attn + Pre-merge LoRA + RTX
-                VSR · khuyên dùng L4) · tối đa 20 giây</option>
+              <option value="scail2_run_v53_fast">SCAIL2 v5.3 Fast (24fps + 4 steps + Sol-Attn + RTX VSR · khuyên dùng
+                L4) · tối đa 20 giây</option>
               <option value="scail2_full">SCAIL2 v4.6 · máy khỏe (FP16) · 15 giây</option>
               <option value="scail2_full_install">Máy khỏe (FP16) · chỉ cài setup</option>
               <option value="scail2_install">Máy yếu (FP8) · chỉ cài setup</option>
@@ -156,8 +156,6 @@
                 Audio)</option>
               <option value="minimax_h3_codecopsd_extra_fp16">MiniMax H3 Ref2VA · CodecOPSD Extra Nét (6 steps · VAE
                 FP16 + Dense cuối)</option>
-              <option value="minimax_h3_codecopsd_motion_transfer">MiniMax H3 Ref2VA · CodecOPSD Extra Motion Transfer
-                (6 steps · Tách nền Video RVM + 640×1152 + RTX VSR)</option>
               <option value="minimax_h3_ref2va_8step_sol_fp16">MiniMax H3 Ref2VA · 8 steps Nét (Sol-Attn + VAE FP16 +
                 Audio)</option>
               <option value="minimax_h3_ref2va">MiniMax H3 Ref2VA · 20 steps + Audio (Khoá nhân vật · &lt;Picture N&gt;)
@@ -340,12 +338,6 @@
                 <input type="checkbox" id="codecopsd-keep-audio" checked />
                 <span><strong>Giữ âm thanh gốc từ &lt;Video 1&gt;</strong><small>Nối soundtrack gốc vào VLM/DiT và ghép
                     lại đúng audio gốc vào MP4 đầu ra (khi có video tham chiếu).</small></span>
-              </label>
-              <label class="aigc-option">
-                <input type="checkbox" id="codecopsd-remove-video-bg" />
-                <span><strong>Tách nền &lt;Video 1&gt; bằng RVM (nền xám trơn)</strong><small>Tự chạy Robust Video
-                    Matting MobileNetV3 trên GPU trước khi render để xoá sạch nền gốc của &lt;Video 1&gt; (tránh đè
-                    nền/bóng ma khi thay nền mới bằng &lt;Picture N&gt;), vẫn giữ nguyên audio gốc.</small></span>
               </label>
               <label class="aigc-option">
                 <input type="checkbox" id="codecopsd-facefusion-hyperswap" />

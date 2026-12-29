@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -13,10 +14,18 @@ import scail2_pipeline as common
 FP16_MODEL = "wan2.1_14B_SCAIL_2_fp16.safetensors"
 
 
-def ensure_full_installation(comfyui, workflow, output_dir, timings):
+def full_model_specs():
     models = dict(installer.MODEL_SPECS)
     directory, url = models.pop(common.LOW_MEMORY_MODEL)
     models[FP16_MODEL] = (directory, url.replace(common.LOW_MEMORY_MODEL, FP16_MODEL))
+    return models
+
+
+def ensure_full_installation(comfyui, workflow, output_dir, timings, *, skip_setup=False):
+    models = full_model_specs()
+    if skip_setup:
+        common.use_installed_setup(comfyui, installer, model_specs=models)
+        return []
     # The shared validator resolves FP16 to FP8 for the low-memory installer.
     installer.workflow_models(workflow)
 
@@ -58,6 +67,8 @@ def parse_args():
     parser.add_argument("--scene-image", default=None)
     parser.add_argument("--video")
     parser.add_argument("--port", type=int, default=8189)
+    parser.add_argument("--skip-setup", action="store_true", default=False)
+    parser.add_argument("--no-scene-composite", dest="scene_composite", action="store_false", default=True)
     args = parser.parse_args()
     if not args.install_only and not (args.image and args.video):
         parser.error("Chạy render cần --image và --video")
@@ -85,13 +96,16 @@ def main():
     image = Path(args.image).resolve()
     scene_image = Path(args.scene_image).resolve() if args.scene_image else None
     video = Path(args.video).resolve()
+    script_dir = Path(__file__).resolve().parent
     job_dir = workflow.parent
     input_dir = comfyui / "input"
     prefix = f"gpu-cloud-runner-{job_dir.name}"
-    image_target = input_dir / f"{prefix}-reference{image.suffix.lower() or '.png'}"
+    use_remote_scene_composite = bool(scene_image is not None and args.scene_composite)
+    image_suffix = ".png" if use_remote_scene_composite else (image.suffix.lower() or ".png")
+    image_target = input_dir / f"{prefix}-reference{image_suffix}"
     scene_target = (
         input_dir / f"{prefix}-scene{scene_image.suffix.lower() or '.png'}"
-        if scene_image is not None
+        if (scene_image is not None and not use_remote_scene_composite)
         else None
     )
     video_target = input_dir / f"{prefix}-driving-30fps.mp4"
@@ -99,6 +113,7 @@ def main():
     patched = job_dir / "scail2-full-run.json"
     log_path = output_dir / "comfyui.log"
     process = log_file = None
+    scene_composite_meta = None
     if (
         not image.is_file()
         or (scene_image is not None and not scene_image.is_file())
@@ -113,11 +128,23 @@ def main():
             common.detect_sage_attention_mode(),
             scene_image_name=scene_target.name if scene_target is not None else None,
         )
+        skip_setup = bool(args.skip_setup) or os.environ.get("SCAIL2_SKIP_SETUP") == "1"
         with installer.record_stage(timings, "setup"):
-            ensure_full_installation(comfyui, workflow, output_dir, timings)
+            ensure_full_installation(comfyui, workflow, output_dir, timings, skip_setup=skip_setup)
+        input_dir.mkdir(parents=True, exist_ok=True)
+        if use_remote_scene_composite:
+            with installer.record_stage(timings, "scene_composite"):
+                scene_composite_meta = common.composite_scene_remote(
+                    image,
+                    scene_image,
+                    image_target,
+                    output_dir / "composited-reference.png",
+                    script_dir=script_dir,
+                    installer=installer,
+                )
         with installer.record_stage(timings, "prepare_inputs"):
-            input_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(image, image_target)
+            if not use_remote_scene_composite:
+                shutil.copy2(image, image_target)
             if scene_image is not None and scene_target is not None:
                 shutil.copy2(scene_image, scene_target)
                 print(f"Đã nạp ảnh background (scene_image): {scene_image.name}", flush=True)
@@ -139,8 +166,11 @@ def main():
                 outputs.append(source.name)
         report = {
             "workflow": workflow.name,
+            "setup_skipped": skip_setup,
             "image": image.name,
             "scene_image": scene_image.name if scene_image is not None else None,
+            "scene_composited_remote": use_remote_scene_composite,
+            "scene_composite_report": scene_composite_meta,
             "video": video.name,
             "outputs": outputs,
             "timings_seconds": timings,

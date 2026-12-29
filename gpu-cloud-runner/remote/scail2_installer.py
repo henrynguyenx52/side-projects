@@ -691,7 +691,11 @@ def download_models(comfyui, models, expected_bytes=0, cache_dir=None):
 def install_requirements(python, directory):
     requirements = directory / "requirements.txt"
     if requirements.is_file():
-        pip_install(python, "-r", str(requirements))
+        constraints = [*_torch_constraint_lines(python), *PIP_COMPAT_CONSTRAINTS]
+        with tempfile.NamedTemporaryFile("w", suffix="-torch-constraints.txt", encoding="utf-8") as handle:
+            handle.write("\n".join(constraints) + "\n")
+            handle.flush()
+            pip_install(python, "-c", handle.name, "-r", str(requirements))
 
 
 def comfy_executable():
@@ -765,6 +769,14 @@ def _clone_all_repositories(comfyui):
         list(pool.map(lambda item: sync_repository(item[0], item[1], missing=item[2]), missing_repos))
 
 
+# NumPy 2.6 removed deprecated np.row_stack; Numba 0.63.0b1 lacked a numpy<2.6 cap
+# and can be selected by uv when numpy 2.6.0 is resolved, crashing PyMatting on import.
+PIP_COMPAT_CONSTRAINTS = (
+    "numpy<2.6",
+    "numba>=0.64",
+)
+
+
 def _torch_constraint_lines(python):
     probe = (
         "import importlib.metadata as m\n"
@@ -794,14 +806,11 @@ def _install_pending_python_packages(comfyui):
         if req.is_file():
             install_args.extend(["-r", str(req)])
     if install_args:
-        constraints = _torch_constraint_lines(sys.executable)
-        if constraints:
-            with tempfile.NamedTemporaryFile("w", suffix="-torch-constraints.txt", encoding="utf-8") as handle:
-                handle.write("\n".join(constraints) + "\n")
-                handle.flush()
-                pip_install(sys.executable, "-c", handle.name, *install_args)
-        else:
-            pip_install(sys.executable, *install_args)
+        constraints = [*_torch_constraint_lines(sys.executable), *PIP_COMPAT_CONSTRAINTS]
+        with tempfile.NamedTemporaryFile("w", suffix="-torch-constraints.txt", encoding="utf-8") as handle:
+            handle.write("\n".join(constraints) + "\n")
+            handle.flush()
+            pip_install(sys.executable, "-c", handle.name, *install_args)
     for repo in pending_repos:
         (repo / PENDING_REQUIREMENTS).unlink(missing_ok=True)
     return bool(pending_repos)

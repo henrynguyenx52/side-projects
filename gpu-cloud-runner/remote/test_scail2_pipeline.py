@@ -958,6 +958,242 @@ class Scail2PipelineTest(unittest.TestCase):
             compile_in_link = next(link for link in graph["links"] if link[0] == compile_in_link_id)
             self.assertEqual(compile_in_link[1], 19)
 
+    def test_auto_unlocks_high_vram_optimizations_for_l40s_while_keeping_24gb_and_32gb_ram_safe(self):
+        # 24 GiB L4 (22.3 GiB VRAM, 32 GiB RAM): defaults keep DynamicVRAM, ChunkFFN, and --disable-pinned-memory
+        l4_auto = PIPELINE.resolve_gpu_memory_optimizations(22.3, 32.0)
+        self.assertFalse(l4_auto["disable_dynamic_vram"])
+        self.assertFalse(l4_auto["bypass_chunk_ffn"])
+        self.assertFalse(l4_auto["pinned_memory"])
+        self.assertEqual(l4_auto["notes"], [])
+
+        # 24 GiB L4 with explicit flags still blocked by 32 GiB VRAM OOM guard
+        l4_forced = PIPELINE.resolve_gpu_memory_optimizations(
+            22.3, 32.0, disable_dynamic_vram=True, bypass_chunk_ffn=True
+        )
+        self.assertFalse(l4_forced["disable_dynamic_vram"])
+        self.assertFalse(l4_forced["bypass_chunk_ffn"])
+        self.assertEqual(len(l4_forced["notes"]), 2)
+
+        # L40S (44.4 GiB VRAM) with 32 GiB container RAM: unlocks VRAM opts, keeps --disable-pinned-memory safe
+        l40s_32ram = PIPELINE.resolve_gpu_memory_optimizations(44.4, 32.0)
+        self.assertTrue(l40s_32ram["disable_dynamic_vram"])
+        self.assertTrue(l40s_32ram["bypass_chunk_ffn"])
+        self.assertFalse(l40s_32ram["pinned_memory"])
+        self.assertTrue(any("giữ --disable-pinned-memory" in note for note in l40s_32ram["notes"]))
+
+        # L40S (44.4 GiB VRAM) with 64 GiB container RAM: unlocks all three including pinned memory
+        l40s_64ram = PIPELINE.resolve_gpu_memory_optimizations(44.4, 64.0)
+        self.assertTrue(l40s_64ram["disable_dynamic_vram"])
+        self.assertTrue(l40s_64ram["bypass_chunk_ffn"])
+        self.assertTrue(l40s_64ram["pinned_memory"])
+        cmd_l40s = PIPELINE.build_comfyui_command(
+            Path("/workspace/ComfyUI"),
+            8189,
+            vram_gib=44.4,
+            disable_pinned_memory=not l40s_64ram["pinned_memory"],
+            disable_dynamic_vram=l40s_64ram["disable_dynamic_vram"],
+            fast_fp8=True,
+        )
+        self.assertIn("--disable-dynamic-vram", cmd_l40s)
+        self.assertNotIn("--disable-pinned-memory", cmd_l40s)
+        self.assertNotIn("--reserve-vram", cmd_l40s)
+
+        # Explicit opt-out flags override L40S auto-unlock
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--no-disable-dynamic-vram", "--no-bypass-chunk-ffn", "--no-pinned-memory",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertFalse(parsed.disable_dynamic_vram)
+            self.assertFalse(parsed.bypass_chunk_ffn)
+            self.assertFalse(parsed.pinned_memory)
+
+        l40s_optout = PIPELINE.resolve_gpu_memory_optimizations(
+            44.4,
+            64.0,
+            disable_dynamic_vram=parsed.disable_dynamic_vram,
+            bypass_chunk_ffn=parsed.bypass_chunk_ffn,
+            pinned_memory=parsed.pinned_memory,
+        )
+        self.assertFalse(l40s_optout["disable_dynamic_vram"])
+        self.assertFalse(l40s_optout["bypass_chunk_ffn"])
+        self.assertFalse(l40s_optout["pinned_memory"])
+
+    def test_skip_setup_uses_installed_models_without_running_installer_or_sage_probe(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--skip-setup",
+        ]):
+            self.assertTrue(PIPELINE.parse_args().skip_setup)
+
+        installer_spec = importlib.util.spec_from_file_location(
+            "scail2_installer", SCRIPT.with_name("scail2_installer.py")
+        )
+        installer_mod = importlib.util.module_from_spec(installer_spec)
+        installer_spec.loader.exec_module(installer_mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comfy = root / "ComfyUI"
+            volume = root / "volume"
+            for name, (subdir, _url) in installer_mod.MODEL_SPECS.items():
+                cached = volume / subdir / name
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_bytes(b"m" * (2 * 2**20))
+
+            with patch.dict(installer_mod.os.environ, {"SCAIL2_MODEL_CACHE": str(volume)}), patch.object(
+                installer_mod, "environment_files_ready", return_value=True
+            ), patch.object(
+                installer_mod, "sageattention_ready", side_effect=AssertionError("should skip sage probe")
+            ), patch.object(
+                installer_mod, "install_models", side_effect=AssertionError("should skip install_models")
+            ), patch.object(
+                PIPELINE.shutil, "which", return_value="/usr/bin/ffprobe"
+            ):
+                PIPELINE.ensure_installation(
+                    comfy, WORKFLOW, root / "out", SCRIPT.parent, installer_mod, {}, skip_setup=True
+                )
+
+            # Missing model raises a clear error telling user to turn off skip-setup
+            first_model, (first_dir, _url) = next(iter(installer_mod.MODEL_SPECS.items()))
+            (volume / first_dir / first_model).unlink()
+            (comfy / "models" / first_dir / first_model).unlink(missing_ok=True)
+            with patch.dict(installer_mod.os.environ, {"SCAIL2_MODEL_CACHE": str(volume)}), patch.object(
+                installer_mod, "environment_files_ready", return_value=True
+            ), patch.object(
+                PIPELINE.shutil, "which", return_value="/usr/bin/ffprobe"
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Chạy thẳng \\(bỏ qua setup\\)"):
+                    PIPELINE.ensure_installation(
+                        comfy, WORKFLOW, root / "out", SCRIPT.parent, installer_mod, {}, skip_setup=True
+                    )
+
+    def test_remote_scene_composite_flags_caches_and_execution(self):
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--scene-image", "bg.png", "--video", "v.mp4", "--output-dir", "/o",
+        ]):
+            self.assertTrue(PIPELINE.parse_args().scene_composite)
+
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--scene-image", "bg.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--no-scene-composite",
+        ]):
+            self.assertFalse(PIPELINE.parse_args().scene_composite)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            volume = root / "volume"
+            volume.mkdir()
+            downloads = []
+
+            class FakeInstaller:
+                def resolve_model_cache_dir(self):
+                    return volume
+
+                def model_cached(self, path):
+                    return path.is_file() and path.stat().st_size > 0
+
+                def download(self, url, dest):
+                    downloads.append((url, dest))
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(b"onnx")
+
+                def pip_install(self, *args, **kwargs):
+                    raise AssertionError("pip_install should not run when packages are present")
+
+            fake_installer = FakeInstaller()
+            with patch.dict(PIPELINE.os.environ, {}, clear=False), patch.object(
+                PIPELINE.importlib.util, "find_spec", return_value=object()
+            ), patch.object(
+                PIPELINE, "probe_scene_composite_runtime", return_value=(True, "")
+            ):
+                u2net_home = PIPELINE.ensure_scene_composite_runtime(fake_installer)
+                self.assertEqual(u2net_home, volume / "u2net")
+                self.assertEqual(PIPELINE.os.environ["U2NET_HOME"], str(volume / "u2net"))
+                self.assertEqual(
+                    PIPELINE.os.environ["NUMBA_CACHE_DIR"], str(volume / ".scail2-numba-cache")
+                )
+                self.assertEqual(len(downloads), 1)
+                self.assertEqual(downloads[0][0], PIPELINE.BIREFNET_PORTRAIT_URL)
+
+                # Second call finds cached model and skips download
+                PIPELINE.ensure_scene_composite_runtime(fake_installer)
+                self.assertEqual(len(downloads), 1)
+
+            # Verify broken numpy/numba runtime is repaired even when find_spec finds all packages
+            repair_calls = []
+
+            class RepairInstaller(FakeInstaller):
+                def _torch_constraint_lines(self, _python):
+                    return ["torch==2.13.0+cu130"]
+
+                def pip_install(self, _python, *args, **_kwargs):
+                    c_idx = args.index("-c")
+                    constraints_text = Path(args[c_idx + 1]).read_text(encoding="utf-8")
+                    repair_calls.append((args, constraints_text))
+
+            with patch.dict(PIPELINE.os.environ, {}, clear=False), patch.object(
+                PIPELINE.importlib.util, "find_spec", return_value=object()
+            ), patch.object(
+                PIPELINE,
+                "probe_scene_composite_runtime",
+                return_value=(False, "AttributeError: module 'numpy' has no attribute 'row_stack'"),
+            ):
+                PIPELINE.ensure_scene_composite_runtime(RepairInstaller())
+
+            self.assertEqual(len(repair_calls), 1)
+            repaired_args, repaired_constraints = repair_calls[0]
+            self.assertIn("torch==2.13.0+cu130", repaired_constraints)
+            self.assertIn("rembg[gpu]==2.0.67", repaired_args)
+            self.assertIn("numpy<2.6", repaired_args)
+            self.assertIn("numba>=0.64", repaired_args)
+
+            # Verify composite_scene_remote writes both destination and preview PNG
+            dest = root / "input" / "ref.png"
+            preview = root / "output" / "composited-reference.png"
+
+            class FakeImage:
+                def convert(self, _mode):
+                    return self
+
+                def save(self, path, format="PNG"):
+                    Path(path).write_bytes(b"PNG-COMPOSITED")
+
+            class FakeCompositeMod:
+                @staticmethod
+                def load_exif_image(_path):
+                    return FakeImage()
+
+                @staticmethod
+                def composite_subject_onto_scene(_subj, _scene, *, device="auto"):
+                    return FakeImage(), {
+                        "mask_source": "birefnet-portrait",
+                        "provider": "CUDAExecutionProvider",
+                        "output_size": [1024, 1856],
+                        "elapsed_seconds": 1.2,
+                    }
+
+            with patch.object(
+                PIPELINE, "ensure_scene_composite_runtime", return_value=volume / "u2net"
+            ), patch.object(
+                PIPELINE, "load_composite_scene_module", return_value=FakeCompositeMod
+            ):
+                meta = PIPELINE.composite_scene_remote(
+                    root / "subject.png",
+                    root / "scene.png",
+                    dest,
+                    preview,
+                    script_dir=SCRIPT.parent,
+                    installer=fake_installer,
+                )
+            self.assertEqual(meta["provider"], "CUDAExecutionProvider")
+            self.assertEqual(dest.read_bytes(), b"PNG-COMPOSITED")
+            self.assertEqual(preview.read_bytes(), b"PNG-COMPOSITED")
+
 
 if __name__ == "__main__":
     unittest.main()

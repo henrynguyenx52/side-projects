@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import gc
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -49,6 +51,13 @@ MAX_OUTPUT_FRAMES = 450
 EXTENDED_OUTPUT_FRAMES = 600
 EXTENDED_NATIVE_BOUND = 704
 GUARDED_GENERATION_FRAMES = 453
+HIGH_VRAM_AUTO_GIB = 32.0
+PINNED_MEMORY_MIN_RAM_GIB = 48.0
+BIREFNET_PORTRAIT_FILENAME = "birefnet-portrait.onnx"
+BIREFNET_PORTRAIT_URL = (
+    "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-portrait-epoch_150.onnx"
+)
+SCENE_COMPOSITE_COMPAT_SPECS = ("numpy<2.6", "numba>=0.64")
 
 
 UPSCALE_PRESETS = (
@@ -81,8 +90,14 @@ def parse_args():
     parser.add_argument("--no-fast-fp8", dest="fast_fp8", action="store_false")
     parser.add_argument("--premerge-loras", action="store_true", default=False)
     parser.add_argument("--no-premerge-loras", dest="premerge_loras", action="store_false")
-    parser.add_argument("--disable-dynamic-vram", action="store_true", default=False)
-    parser.add_argument("--bypass-chunk-ffn", action="store_true", default=False)
+    parser.add_argument("--disable-dynamic-vram", action="store_true", default=None)
+    parser.add_argument("--no-disable-dynamic-vram", dest="disable_dynamic_vram", action="store_false")
+    parser.add_argument("--bypass-chunk-ffn", action="store_true", default=None)
+    parser.add_argument("--no-bypass-chunk-ffn", dest="bypass_chunk_ffn", action="store_false")
+    parser.add_argument("--pinned-memory", action="store_true", default=None)
+    parser.add_argument("--no-pinned-memory", dest="pinned_memory", action="store_false")
+    parser.add_argument("--skip-setup", action="store_true", default=False)
+    parser.add_argument("--no-scene-composite", dest="scene_composite", action="store_false", default=True)
     parser.add_argument(
         "--upscale-preset",
         choices=list(UPSCALE_PRESETS),
@@ -132,9 +147,48 @@ def installation_ready(comfyui, installer):
     return installer.sageattention_ready(sys.executable)
 
 
-def ensure_installation(comfyui, workflow, output_dir, script_dir, installer, timings=None):
+def use_installed_setup(comfyui, installer, *, model_specs=None):
+    hint = 'Tắt “Chạy thẳng (bỏ qua setup)” rồi chạy lại.'
+    print("Chạy thẳng SCAIL2 (bỏ qua setup) · dùng ComfyUI và model có sẵn", flush=True)
+    if not installer.environment_files_ready(comfyui) or not shutil.which("ffprobe"):
+        raise RuntimeError(
+            f"ComfyUI/custom nodes SCAIL2 tại {comfyui} hoặc ffmpeg/ffprobe chưa sẵn sàng. {hint}"
+        )
+    specs = model_specs if model_specs is not None else installer.MODEL_SPECS
+    active_cache = installer.resolve_model_cache_dir() if hasattr(installer, "resolve_model_cache_dir") else None
+    missing = []
+    for filename, (directory, _url) in specs.items():
+        if hasattr(installer, "resolve_model_locations"):
+            _target, _comfy_dest, cached = installer.resolve_model_locations(
+                comfyui, directory, filename, cache_dir=active_cache
+            )
+            if not cached:
+                missing.append(f"{directory}/{filename}")
+        else:
+            model = comfyui / "models" / directory / filename
+            if not installer.model_cached(model):
+                missing.append(f"{directory}/{filename}")
+    if missing:
+        raise RuntimeError(
+            f"Thiếu model SCAIL2 đã cài trong {comfyui / 'models'}: {', '.join(missing)}. {hint}"
+        )
+
+
+def ensure_installation(
+    comfyui,
+    workflow,
+    output_dir,
+    script_dir,
+    installer,
+    timings=None,
+    *,
+    skip_setup=False,
+):
     if timings is None:
         timings = {}
+    if skip_setup:
+        use_installed_setup(comfyui, installer)
+        return
     if installation_ready(comfyui, installer):
         print("SCAIL2 đã cài đủ; bỏ qua bước download model", flush=True)
         installer.check_model_disk_space(comfyui, {}, output_dir)
@@ -1450,6 +1504,97 @@ def detect_gpu_vram_gib():
         return 0.0
 
 
+def detect_available_ram_gib():
+    """Return usable RAM in GiB, respecting Linux cgroup memory limits inside containers."""
+    limits = []
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        if page_size > 0 and phys_pages > 0:
+            limits.append(page_size * phys_pages)
+    except (AttributeError, ValueError, OSError):
+        pass
+    for cgroup_path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            raw = cgroup_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if raw.isdigit():
+            value = int(raw)
+            if 0 < value < (1 << 60):
+                limits.append(value)
+    if not limits:
+        return 0.0
+    return round(min(limits) / 2**30, 2)
+
+
+def resolve_gpu_memory_optimizations(
+    vram_gib,
+    ram_gib=0.0,
+    *,
+    disable_dynamic_vram=None,
+    bypass_chunk_ffn=None,
+    pinned_memory=None,
+):
+    """Auto-unlock >=32 GiB GPU optimizations (L40S/A100/H100) while keeping 24 GiB safe."""
+    high_vram = vram_gib >= HIGH_VRAM_AUTO_GIB
+    enough_ram_for_pinned = ram_gib >= PINNED_MEMORY_MIN_RAM_GIB
+    notes = []
+
+    if disable_dynamic_vram is None:
+        use_disable_dynamic_vram = high_vram
+    else:
+        use_disable_dynamic_vram = bool(disable_dynamic_vram)
+        if use_disable_dynamic_vram and 0 < vram_gib < HIGH_VRAM_AUTO_GIB:
+            notes.append(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ DynamicVRAM để tránh OOM")
+            use_disable_dynamic_vram = False
+
+    if bypass_chunk_ffn is None:
+        use_bypass_chunk_ffn = high_vram
+    else:
+        use_bypass_chunk_ffn = bool(bypass_chunk_ffn)
+        if use_bypass_chunk_ffn and 0 < vram_gib < HIGH_VRAM_AUTO_GIB:
+            notes.append(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ WanChunkFeedForward để tránh OOM")
+            use_bypass_chunk_ffn = False
+
+    if pinned_memory is None:
+        use_pinned_memory = high_vram and enough_ram_for_pinned
+    else:
+        use_pinned_memory = bool(pinned_memory)
+        if use_pinned_memory and 0 < ram_gib < PINNED_MEMORY_MIN_RAM_GIB:
+            notes.append(
+                f"Cảnh báo: RAM khả dụng {ram_gib:.1f} GiB < 48 GiB; pinned memory có thể gây cgroup OOM"
+            )
+
+    if high_vram:
+        unlocked = []
+        if disable_dynamic_vram is None and use_disable_dynamic_vram:
+            unlocked.append("tắt DynamicVRAM")
+        if bypass_chunk_ffn is None and use_bypass_chunk_ffn:
+            unlocked.append("bỏ WanChunkFeedForward")
+        if pinned_memory is None and use_pinned_memory:
+            unlocked.append("bật pinned memory")
+        if unlocked:
+            extra = ""
+            if pinned_memory is None and not use_pinned_memory and ram_gib > 0:
+                extra = f" (giữ --disable-pinned-memory vì RAM {ram_gib:.1f} GiB < 48 GiB)"
+            notes.append(
+                f"Auto tối ưu GPU VRAM cao ({vram_gib:.1f} GiB >= 32 GiB): "
+                + ", ".join(unlocked)
+                + extra
+            )
+
+    return {
+        "disable_dynamic_vram": use_disable_dynamic_vram,
+        "bypass_chunk_ffn": use_bypass_chunk_ffn,
+        "pinned_memory": use_pinned_memory,
+        "notes": notes,
+    }
+
+
 def resolve_compile_cache_root(comfyui, cache_dir=None):
     """Choose a persistent directory for TorchInductor and Triton compile caches."""
     if cache_dir is not None:
@@ -1860,6 +2005,181 @@ def run_post_upscale(args, comfyui, native_videos, output_dir, script_dir, insta
             shutil.rmtree(rife_stage_dir, ignore_errors=True)
 
 
+def configure_scene_composite_caches(installer):
+    """Persist BiRefNet ONNX weights and PyMatting/Numba JIT cache on the model volume."""
+    cache_dir = (
+        installer.resolve_model_cache_dir()
+        if hasattr(installer, "resolve_model_cache_dir")
+        else None
+    )
+    if cache_dir is not None:
+        u2net_home = Path(cache_dir) / "u2net"
+        numba_cache = Path(cache_dir) / ".scail2-numba-cache"
+    else:
+        u2net_home = Path(os.environ.get("U2NET_HOME") or (Path.home() / ".u2net"))
+        numba_cache = Path(os.environ.get("NUMBA_CACHE_DIR") or "/tmp/gcr-numba-cache")
+    u2net_home.mkdir(parents=True, exist_ok=True)
+    numba_cache.mkdir(parents=True, exist_ok=True)
+    os.environ["U2NET_HOME"] = str(u2net_home)
+    os.environ["NUMBA_CACHE_DIR"] = str(numba_cache)
+    return u2net_home, numba_cache
+
+
+def probe_scene_composite_runtime(python=sys.executable):
+    """Verify rembg/onnxruntime/PyMatting/Numba import cleanly in an isolated subprocess."""
+    probe = (
+        "import onnxruntime, rembg, scipy\n"
+        "from pymatting.foreground.estimate_foreground_ml import estimate_foreground_ml\n"
+    )
+    try:
+        result = subprocess.run(
+            [python, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if result.returncode == 0:
+        return True, ""
+    lines = [line.strip() for line in (result.stderr or result.stdout or "").splitlines() if line.strip()]
+    return False, lines[-1] if lines else f"exit code {result.returncode}"
+
+
+def _install_scene_composite_packages(installer, package_spec):
+    torch_constraints = (
+        installer._torch_constraint_lines(sys.executable)
+        if hasattr(installer, "_torch_constraint_lines")
+        else []
+    )
+    if torch_constraints:
+        with tempfile.NamedTemporaryFile("w", suffix="-torch-constraints.txt", encoding="utf-8") as handle:
+            handle.write("\n".join(torch_constraints) + "\n")
+            handle.flush()
+            installer.pip_install(
+                sys.executable,
+                "-c",
+                handle.name,
+                "--quiet",
+                package_spec,
+                *SCENE_COMPOSITE_COMPAT_SPECS,
+            )
+    else:
+        installer.pip_install(
+            sys.executable,
+            "--quiet",
+            package_spec,
+            *SCENE_COMPOSITE_COMPAT_SPECS,
+        )
+
+
+def ensure_scene_composite_runtime(installer):
+    """Ensure rembg + PyMatting + BiRefNet-portrait ONNX are ready on the remote GPU host."""
+    u2net_home, _numba_cache = configure_scene_composite_caches(installer)
+    missing_pkgs = [
+        pkg
+        for pkg in ("rembg", "pymatting", "scipy", "onnxruntime")
+        if importlib.util.find_spec(pkg) is None
+    ]
+    probe_error = ""
+    if not missing_pkgs:
+        probe_ok, probe_error = probe_scene_composite_runtime(sys.executable)
+    else:
+        probe_ok = False
+
+    if missing_pkgs or not probe_ok:
+        if missing_pkgs:
+            print(
+                f"Cài runtime tách nền BiRefNet GPU trên remote ({', '.join(missing_pkgs)})…",
+                flush=True,
+            )
+        else:
+            print(
+                f"Runtime tách nền BiRefNet/PyMatting gặp lỗi tương thích ({probe_error}); "
+                "tự đồng bộ lại numpy<2.6 + numba>=0.64…",
+                flush=True,
+            )
+        try:
+            _install_scene_composite_packages(installer, "rembg[gpu]==2.0.67")
+        except Exception as gpu_err:
+            print(
+                f"Không cài được rembg[gpu] ({gpu_err}); chuyển sang rembg[cpu]==2.0.67…",
+                flush=True,
+            )
+            _install_scene_composite_packages(installer, "rembg[cpu]==2.0.67")
+        importlib.invalidate_caches()
+
+    model_path = u2net_home / BIREFNET_PORTRAIT_FILENAME
+    if not installer.model_cached(model_path):
+        print(f"Tải trước {BIREFNET_PORTRAIT_FILENAME} vào {u2net_home}…", flush=True)
+        installer.download(BIREFNET_PORTRAIT_URL, model_path)
+    return u2net_home
+
+
+def load_composite_scene_module(script_dir):
+    candidates = [
+        Path(script_dir) / "composite_scene.py",
+        Path(script_dir).parent / "scripts" / "composite_scene.py",
+    ]
+    script_path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if script_path is None:
+        raise RuntimeError(f"Không tìm thấy composite_scene.py trong {script_dir}")
+    spec = importlib.util.spec_from_file_location("composite_scene", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Không load được {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def composite_scene_remote(
+    subject_path,
+    scene_path,
+    destination_path,
+    preview_path,
+    *,
+    script_dir,
+    installer,
+):
+    """Run BiRefNet-portrait + PyMatting anti-halo compositing on the remote GPU host."""
+    ensure_scene_composite_runtime(installer)
+    composite_mod = load_composite_scene_module(script_dir)
+    print(
+        f"Tách nền BiRefNet + khử viền trắng & ghép bối cảnh trên GPU remote · "
+        f"{Path(subject_path).name} + {Path(scene_path).name}",
+        flush=True,
+    )
+    subject_rgba = composite_mod.load_exif_image(Path(subject_path)).convert("RGBA")
+    scene_img = composite_mod.load_exif_image(Path(scene_path))
+    result, meta = composite_mod.composite_subject_onto_scene(
+        subject_rgba,
+        scene_img,
+        device="auto",
+    )
+    destination_path = Path(destination_path)
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    result.save(destination_path, format="PNG")
+    if preview_path is not None:
+        preview_path = Path(preview_path)
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(destination_path, preview_path)
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    print(
+        f"Đã ghép bối cảnh sạch viền trên remote ({meta['mask_source']} · {meta['provider']}, "
+        f"{meta['output_size'][0]}×{meta['output_size'][1]}, {meta['elapsed_seconds']:.1f}s) "
+        f"→ {destination_path.name} (bỏ qua SAM3 cutout)",
+        flush=True,
+    )
+    return meta
+
+
 def stop_comfyui(process, log_file):
     if process is not None and process.poll() is None:
         process.terminate()
@@ -1899,16 +2219,28 @@ def main():
     installer = load_installer(script_dir)
     installer.reexec_with_torch_python_if_available()
     timings = {}
+    skip_setup = bool(args.skip_setup) or os.environ.get("SCAIL2_SKIP_SETUP") == "1"
     with installer.record_stage(timings, "setup"):
-        ensure_installation(comfyui, workflow, output_dir, script_dir, installer, timings)
-        ensure_context_sampling_plugin(comfyui, workflow, installer)
+        ensure_installation(
+            comfyui,
+            workflow,
+            output_dir,
+            script_dir,
+            installer,
+            timings,
+            skip_setup=skip_setup,
+        )
+        if not skip_setup:
+            ensure_context_sampling_plugin(comfyui, workflow, installer)
     if not installer.scail2_comfyui_ready(comfyui):
         raise RuntimeError(f"ComfyUI tại {comfyui} vẫn thiếu SCAIL2ColoredMask/SAM3 sau khi cập nhật")
     job_tag = workflow.parent.name.replace("/", "_")
     comfy_input_root = comfyui / "input"
     comfy_input_root.mkdir(parents=True, exist_ok=True)
     input_prefix = f"gpu-cloud-runner-{job_tag}"
-    image_target = comfy_input_root / f"{input_prefix}-reference{image.suffix.lower() or '.png'}"
+    use_remote_scene_composite = bool(scene_image is not None and args.scene_composite)
+    image_suffix = ".png" if use_remote_scene_composite else (image.suffix.lower() or ".png")
+    image_target = comfy_input_root / f"{input_prefix}-reference{image_suffix}"
     face_target = (
         comfy_input_root / f"{input_prefix}-face{face_image.suffix.lower() or '.png'}"
         if face_image is not None
@@ -1916,7 +2248,7 @@ def main():
     )
     scene_target = (
         comfy_input_root / f"{input_prefix}-scene{scene_image.suffix.lower() or '.png'}"
-        if scene_image is not None
+        if (scene_image is not None and not use_remote_scene_composite)
         else None
     )
     # VHS enumerates videos from the input root when ComfyUI starts. Keeping the
@@ -1929,8 +2261,14 @@ def main():
     decode_height, output_name_prefix = workflow_runtime_options(workflow)
     torch_compile = detect_torch_compile_support()
     vram_gib = detect_gpu_vram_gib()
-    if vram_gib > 0:
-        print(f"GPU VRAM: {vram_gib:.1f} GiB", flush=True)
+    ram_gib = detect_available_ram_gib()
+    if vram_gib > 0 or ram_gib > 0:
+        parts = []
+        if vram_gib > 0:
+            parts.append(f"GPU VRAM: {vram_gib:.1f} GiB")
+        if ram_gib > 0:
+            parts.append(f"RAM khả dụng: {ram_gib:.1f} GiB")
+        print(" · ".join(parts), flush=True)
 
     use_sol_attn = bool(args.sol_attn)
     if use_sol_attn and not sparse_attention_available(comfyui):
@@ -1943,14 +2281,18 @@ def main():
     if use_fast_fp8 and not detect_ada_fp8_support():
         print("GPU không phải Ada/SM89+; bỏ qua --fast fp8_matrix_mult cublas_ops", flush=True)
         use_fast_fp8 = False
-    use_disable_dynamic_vram = bool(args.disable_dynamic_vram)
-    if use_disable_dynamic_vram and 0 < vram_gib < 32.0:
-        print(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ DynamicVRAM để tránh OOM", flush=True)
-        use_disable_dynamic_vram = False
-    use_bypass_chunk_ffn = bool(args.bypass_chunk_ffn)
-    if use_bypass_chunk_ffn and 0 < vram_gib < 32.0:
-        print(f"VRAM {vram_gib:.1f} GiB < 32 GiB; giữ WanChunkFeedForward để tránh OOM", flush=True)
-        use_bypass_chunk_ffn = False
+    mem_opts = resolve_gpu_memory_optimizations(
+        vram_gib,
+        ram_gib,
+        disable_dynamic_vram=args.disable_dynamic_vram,
+        bypass_chunk_ffn=args.bypass_chunk_ffn,
+        pinned_memory=args.pinned_memory,
+    )
+    for note in mem_opts["notes"]:
+        print(note, flush=True)
+    use_disable_dynamic_vram = mem_opts["disable_dynamic_vram"]
+    use_bypass_chunk_ffn = mem_opts["bypass_chunk_ffn"]
+    use_pinned_memory = mem_opts["pinned_memory"]
 
     merged_model_name = None
     merged_lora_node_ids = []
@@ -1967,9 +2309,21 @@ def main():
     comfy_log = output_dir / "comfyui.log"
     process = None
     log_file = None
+    scene_composite_meta = None
     try:
+        if use_remote_scene_composite:
+            with installer.record_stage(timings, "scene_composite"):
+                scene_composite_meta = composite_scene_remote(
+                    image,
+                    scene_image,
+                    image_target,
+                    output_dir / "composited-reference.png",
+                    script_dir=script_dir,
+                    installer=installer,
+                )
         with installer.record_stage(timings, "prepare_inputs"):
-            shutil.copy2(image, image_target)
+            if not use_remote_scene_composite:
+                shutil.copy2(image, image_target)
             if face_image is not None and face_target is not None:
                 shutil.copy2(face_image, face_target)
             if scene_image is not None and scene_target is not None:
@@ -2011,7 +2365,8 @@ def main():
             f"{', fast-fp8' if use_fast_fp8 else ''}"
             f"{', premerged-loras' if merged_model_name else ''}"
             f"{', no-dynamic-vram' if use_disable_dynamic_vram else ''}"
-            f"{', no-chunk-ffn' if use_bypass_chunk_ffn else ''}): "
+            f"{', no-chunk-ffn' if use_bypass_chunk_ffn else ''}"
+            f"{', pinned-mem' if use_pinned_memory else ''}): "
             f"model node {MODEL_NODE_ID}, image node {IMAGE_NODE_ID}, video node {VIDEO_NODE_ID}, output node {OUTPUT_NODE_ID}",
             flush=True,
         )
@@ -2021,6 +2376,7 @@ def main():
                 port,
                 comfy_log,
                 vram_gib=vram_gib,
+                disable_pinned_memory=not use_pinned_memory,
                 disable_dynamic_vram=use_disable_dynamic_vram,
                 fast_fp8=use_fast_fp8,
             )
@@ -2053,6 +2409,7 @@ def main():
         )
         report = {
             "workflow": workflow.name,
+            "setup_skipped": skip_setup,
             "image": image.name,
             "face_image": face_image.name if face_image is not None else None,
             "scene_image": scene_image.name if scene_image is not None else None,
@@ -2067,9 +2424,14 @@ def main():
             "fast_fp8": use_fast_fp8,
             "premerge_loras": bool(merged_model_name),
             "merged_model": merged_model_name,
+            "gpu_vram_gib": vram_gib or None,
+            "available_ram_gib": ram_gib or None,
             "disable_dynamic_vram": use_disable_dynamic_vram,
             "bypass_chunk_ffn": use_bypass_chunk_ffn,
-            "scene_sam_builder": bool(scene_image is not None),
+            "pinned_memory": use_pinned_memory,
+            "scene_composited_remote": use_remote_scene_composite,
+            "scene_composite_report": scene_composite_meta,
+            "scene_sam_builder": bool(scene_target is not None),
             "rife_fps": float(args.rife_fps or 0.0) or None,
             "rife_report": rife_report,
             "upscale_preset": args.upscale_preset,

@@ -9,6 +9,8 @@ import {
   buildDetachedLaunchCommand,
   buildDetachedTailCommand,
   buildMiniMaxH3CommandTemplate,
+  buildSshControlPath,
+  buildTarUploadRemoteCommand,
   createLineReader,
   createUniqueTimestampId,
   expandCommand,
@@ -24,6 +26,7 @@ import {
   safeName,
   selectBackgroundImages,
   shellQuote,
+  stripSceneImageFlag,
   validateRemoteBase,
 } from '../src/remote.js';
 
@@ -52,6 +55,18 @@ test('expandCommand expands supported placeholders only', () => {
     inputDir: '/tmp/in', outputDir: '/tmp/out', images: ['/tmp/in/a.png'], sceneImage: '/tmp/in/bg.jpg', videos: [], prompt: '', runner: '/tmp/run.py', workflow: '/tmp/flow.json',
   });
   assert.equal(result, "run '/tmp/run.py' --workflow '/tmp/flow.json' --in '/tmp/in' --images '/tmp/in/a.png' --scene-image '/tmp/in/bg.jpg' --x {unknown}");
+});
+
+test('stripSceneImageFlag removes --scene-image cleanly when composited locally', () => {
+  const cmd = 'python {runner} --image {images} --video {videos} --scene-image {scene_image} --output-dir {output_dir}';
+  assert.equal(
+    stripSceneImageFlag(cmd),
+    'python {runner} --image {images} --video {videos} --output-dir {output_dir}',
+  );
+  assert.equal(
+    stripSceneImageFlag("python {runner} --scene-image '/tmp/bg.png' --output-dir {output_dir}"),
+    'python {runner} --output-dir {output_dir}',
+  );
 });
 
 test('expandCommand handles MiniMax H3 FL2VA with empty images and prompt', () => {
@@ -441,26 +456,49 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate support sharp 8-s
     facefusionHyperswap: true,
   });
   assert.match(codecopsdWithFaceFusion, /--codecopsd-extra .*--facefusion-hyperswap --output-dir/);
+});
 
-  const motionModel = normalizeVideoApiModel('minimax-h3-codecopsd-motion-transfer');
-  assert.equal(motionModel.preset, 'minimax_h3_codecopsd_motion_transfer');
-  assert.equal(motionModel.codecopsdExtra, true);
-  assert.equal(motionModel.removeVideoBg, true);
-  assert.equal(motionModel.dropRate, 75);
-  assert.equal(motionModel.keepVideoAudio, true);
+test('buildSshControlPath produces short deterministic socket paths under /tmp', () => {
+  const a = buildSshControlPath({ username: 'root', host: '127.0.0.1', port: 51729, identityPath: '' });
+  const b = buildSshControlPath({ username: 'root', host: '127.0.0.1', port: 51729, identityPath: '' });
+  const c = buildSshControlPath({ username: 'root', host: '127.0.0.1', port: 51730, identityPath: '' });
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.ok(a.startsWith('/tmp/gcr-ssh-') && a.endsWith('.sock'));
+  assert.ok(a.length < 64);
+});
 
-  const motionCmd = buildMiniMaxH3CommandTemplate({
-    task: 'ref2va',
-    duration: 15,
-    codecopsdExtra: true,
-    removeVideoBg: true,
-    dropRate: 75,
-    hasVideos: true,
-    keepVideoAudio: true,
-    upscalePreset: 'rtx_vsr_upscale',
-  });
-  assert.match(
-    motionCmd,
-    /--codecopsd-extra .*--drop-rate 75 .*--remove-video-bg .*--videos \{videos\} --keep-video-audio .*--upscale-preset rtx_vsr_upscale --output-dir/,
+test('buildTarUploadRemoteCommand prepares job dirs and extracts tar stream cleanly', async () => {
+  const cmd = buildTarUploadRemoteCommand('/workspace/gpu-jobs/job1', '/workspace/gpu-jobs/job1/input', '/workspace/gpu-jobs/job1/output');
+  assert.equal(
+    cmd,
+    "rm -rf '/workspace/gpu-jobs/job1/input' '/workspace/gpu-jobs/job1/output' && mkdir -p '/workspace/gpu-jobs/job1' '/workspace/gpu-jobs/job1/input' '/workspace/gpu-jobs/job1/output' && tar -xf - -C '/workspace/gpu-jobs/job1'",
   );
+  assert.equal(isTransientSshFailure(1, 'ControlSocket /tmp/gcr-ssh-abc.sock already exists, disabling multiplexing'), true);
+  assert.equal(isTransientSshFailure(255, 'mux_client_request_session: session request failed'), true);
+
+  // Verify end-to-end tar streaming with symlink staging preserves structure without ._ AppleDouble files.
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'gcr-tar-test-'));
+  try {
+    const src = path.join(tmp, 'src');
+    const stage = path.join(tmp, 'stage');
+    const dest = path.join(tmp, 'dest');
+    await fsp.mkdir(src, { recursive: true });
+    await fsp.mkdir(path.join(stage, 'input'), { recursive: true });
+    await fsp.writeFile(path.join(src, 'script.py'), 'print("ok")\n');
+    await fsp.writeFile(path.join(src, 'img.png'), 'PNGDATA');
+    await fsp.symlink(path.join(src, 'script.py'), path.join(stage, 'script.py'));
+    await fsp.symlink(path.join(src, 'img.png'), path.join(stage, 'input', 'img.png'));
+
+    const tarFlags = process.platform === 'darwin' ? '--no-xattrs -chf -' : '-chf -';
+    const extractCmd = buildTarUploadRemoteCommand(dest, path.join(dest, 'input'), path.join(dest, 'output'));
+    execFileSync('bash', ['-c', `COPYFILE_DISABLE=1 tar ${tarFlags} -C ${shellQuote(stage)} . | (${extractCmd})`]);
+
+    assert.equal(await fsp.readFile(path.join(dest, 'script.py'), 'utf8'), 'print("ok")\n');
+    assert.equal(await fsp.readFile(path.join(dest, 'input', 'img.png'), 'utf8'), 'PNGDATA');
+    const destEntries = await fsp.readdir(dest);
+    assert.ok(!destEntries.some((name) => name.startsWith('._')));
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
 });
