@@ -43,6 +43,7 @@ muse-tool/data/
 
 # Local-only projects
 /VoiceStudio/
+/stickman-2d-studio/
 
 # JS
 node_modules/
