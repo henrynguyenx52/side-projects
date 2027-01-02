@@ -74,6 +74,8 @@ const codecopsdPruning = document.querySelector('#codecopsd-pruning');
 const codecopsdSolAttn = document.querySelector('#codecopsd-sol-attn');
 const codecopsdKeepAudio = document.querySelector('#codecopsd-keep-audio');
 const codecopsdFaceFusion = document.querySelector('#codecopsd-facefusion-hyperswap');
+const codecopsdFaceFusionModeWrap = document.querySelector('#codecopsd-facefusion-mode-wrap');
+const codecopsdFaceFusionMode = document.querySelector('#codecopsd-facefusion-mode');
 const swapOptions = document.querySelector('#swap-options');
 const swapDuration = document.querySelector('#swap-duration');
 const swapStart = document.querySelector('#swap-start');
@@ -107,7 +109,15 @@ const h3frSteps = document.querySelector('#h3fr-steps');
 const h3frFlowLock = document.querySelector('#h3fr-flow-lock');
 const h3frToneMatch = document.querySelector('#h3fr-tone-match');
 const h3frV2Enhance = document.querySelector('#h3fr-v2-enhance');
+const h3frMultiPerson = document.querySelector('#h3fr-multi-person');
 const faceFusionOptions = document.querySelector('#facefusion-options');
+const ffIdentityMode = document.querySelector('#ff-identity-mode');
+const ffMatchThresholdWrap = document.querySelector('#ff-match-threshold-wrap');
+const ffMatchThreshold = document.querySelector('#ff-match-threshold');
+const ffReferenceDistanceWrap = document.querySelector('#ff-reference-distance-wrap');
+const ffReferenceDistance = document.querySelector('#ff-reference-distance');
+const ffSkipProfileWrap = document.querySelector('#ff-skip-profile-wrap');
+const ffSkipExtremeProfile = document.querySelector('#ff-skip-extreme-profile');
 const ffSwapperModel = document.querySelector('#ff-swapper-model');
 const ffPixelBoost = document.querySelector('#ff-pixel-boost');
 const ffEnhancerModel = document.querySelector('#ff-enhancer-model');
@@ -175,7 +185,7 @@ const presetCommands = {
   h3_face_restore: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --inputs {videos} --crop-size 256 --vosr2-upscale 2 --crop-factor 2.5 --confidence 0.35 --color-alignment wavelet --paste-region face_only --blend 1.0 --vosr2-dtype default --output-dir {output_dir}`,
   [rtxVsrPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --inputs {videos} --output-dir {output_dir}`,
   h3_facerefine_plus: `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --mode v1 --denoise 0.35 --canvas-size 512 --turbo-steps 4 --flow-lock --tone-match --inputs {videos} --identity-refs {images} --precision auto --output-dir {output_dir}`,
-  [faceFusionPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} --swapper-model hyperswap_1a_256 --pixel-boost 512x512 --enhancer-model gfpgan_1.4 --enhancer-blend 45 --occluder-model xseg_1 --mask-blur 0.35 --output-dir {output_dir}`,
+  [faceFusionPreset]: `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} --identity-mode auto --match-threshold 0.72 --reference-face-distance 0.40 --swapper-model hyperswap_1a_256 --pixel-boost 512x512 --enhancer-model gpen_bfr_512 --enhancer-blend 65 --occluder-model xseg_1 --mask-blur 0.35 --output-dir {output_dir}`,
   custom: 'python /opt/model/run.py --images {images} --videos {videos} --prompt {prompt} --output {output_dir}',
 };
 presetCommands.scail2_full = presetCommands.scail2_run;
@@ -311,6 +321,7 @@ function syncMiniMaxCommand() {
   cmd = cmd.replace(/\s+--no-codecopsd/g, '');
   cmd = cmd.replace(/\s+--no-sol-attn/g, '');
   cmd = cmd.replace(/\s+--facefusion-hyperswap/g, '');
+  cmd = cmd.replace(/\s+--facefusion-identity-mode\s+\S+/g, '');
   if (isCodecopsd) {
     const picSize = codecopsdPictureSize?.value || 'adjusted';
     const vidSize = codecopsdVideoSize?.value || 'adjusted';
@@ -326,9 +337,17 @@ function syncMiniMaxCommand() {
     if (codecopsdSolAttn && !codecopsdSolAttn.checked) {
       cmd = cmd.replace('--output-dir', '--no-sol-attn --output-dir');
     }
-    if (codecopsdFaceFusion?.checked) {
+    const ffEnabled = Boolean(codecopsdFaceFusion?.checked);
+    codecopsdFaceFusionModeWrap?.classList.toggle('hidden', !ffEnabled);
+    if (ffEnabled) {
       cmd = cmd.replace('--output-dir', '--facefusion-hyperswap --output-dir');
+      const ffMode = codecopsdFaceFusionMode?.value || 'auto';
+      if (ffMode !== 'auto') {
+        cmd = cmd.replace('--output-dir', `--facefusion-identity-mode ${ffMode} --output-dir`);
+      }
     }
+  } else {
+    codecopsdFaceFusionModeWrap?.classList.add('hidden');
   }
 
   cmd = cmd.replace(/\s+--videos\s+\{videos\}/g, '');
@@ -464,19 +483,31 @@ function syncH3FaceRefinePlusCommand() {
   const flowFlag = h3frFlowLock?.checked ? '--flow-lock' : '--no-flow-lock';
   const toneFlag = h3frToneMatch?.checked ? '--tone-match' : '--no-tone-match';
   const v2EnhanceFlag = mode !== 'v1' && h3frV2Enhance?.checked ? ' --v2-perfect-enhance' : '';
-  form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --mode ${mode} --denoise ${denoise} --canvas-size ${canvas} --turbo-steps ${steps} ${flowFlag} ${toneFlag}${v2EnhanceFlag} --inputs {videos} --identity-refs {images} --precision auto --output-dir {output_dir}`;
+  const multiPersonFlag = h3frMultiPerson?.checked ? ' --multi-person' : '';
+  form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --comfyui /workspace/ComfyUI --mode ${mode} --denoise ${denoise} --canvas-size ${canvas} --turbo-steps ${steps} ${flowFlag} ${toneFlag}${v2EnhanceFlag}${multiPersonFlag} --inputs {videos} --identity-refs {images} --precision auto --output-dir {output_dir}`;
 }
 
 function syncFaceFusionCommand() {
   if (modelPreset.value !== faceFusionPreset) return;
+  const identityMode = ffIdentityMode?.value || 'auto';
+  const matchThreshold = ffMatchThreshold?.value || '0.72';
+  const refDistance = ffReferenceDistance?.value || '0.40';
   const swapper = ffSwapperModel?.value || 'hyperswap_1a_256';
   const boost = ffPixelBoost?.value || '512x512';
-  const enhancer = ffEnhancerModel?.value || 'gfpgan_1.4';
-  const blend = ffEnhancerBlend?.value || '45';
+  const enhancer = ffEnhancerModel?.value || 'gpen_bfr_512';
+  const blend = ffEnhancerBlend?.value || '65';
   const occluder = ffOccluderModel?.value || 'xseg_1';
   const blur = ffMaskBlur?.value || '0.35';
   ffEnhancerBlendWrap?.classList.toggle('hidden', enhancer === 'none');
-  form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} --swapper-model ${swapper} --pixel-boost ${boost} --enhancer-model ${enhancer} --enhancer-blend ${blend} --occluder-model ${occluder} --mask-blur ${blur} --output-dir {output_dir}`;
+  const isSingle = identityMode === 'single';
+  ffMatchThresholdWrap?.classList.toggle('hidden', isSingle);
+  ffReferenceDistanceWrap?.classList.toggle('hidden', isSingle);
+  ffSkipProfileWrap?.classList.toggle('hidden', isSingle);
+  const profileFlag = !isSingle && ffSkipExtremeProfile && !ffSkipExtremeProfile.checked ? ' --no-skip-extreme-profile' : '';
+  const matchingFlags = isSingle
+    ? `--identity-mode single`
+    : `--identity-mode ${identityMode} --match-threshold ${matchThreshold} --reference-face-distance ${refDistance}${profileFlag}`;
+  form.elements.command.value = `${minimaxPythonSelector}; "$PYTHON" {runner} --facefusion-dir /workspace/facefusion --inputs {videos} --source-paths {images} ${matchingFlags} --swapper-model ${swapper} --pixel-boost ${boost} --enhancer-model ${enhancer} --enhancer-blend ${blend} --occluder-model ${occluder} --mask-blur ${blur} --output-dir {output_dir}`;
 }
 
 function syncH3FaceRestoreCommand() {
@@ -562,9 +593,9 @@ function updatePreset() {
   imageInput.disabled = hideImageZone;
   imageZone.classList.toggle('hidden', hideImageZone);
   imageZone.querySelector('strong').textContent = isFaceFusion
-    ? 'Ảnh chân dung nguồn (1–3 ảnh rõ mặt)'
+    ? 'Ảnh chân dung nguồn (1–9 ảnh rõ mặt)'
     : isH3FaceRefinePlus
-      ? 'Ảnh chân dung tham chiếu (1–3 ảnh · <Picture 1>..3)'
+      ? 'Ảnh chân dung tham chiếu (1–9 ảnh · <Picture 1>..9)'
       : isH3FaceRestore
         ? 'Ảnh khuôn mặt tham chiếu (tuỳ chọn · tối đa 1)'
         : isMiniMaxSwap
@@ -577,9 +608,9 @@ function updatePreset() {
                 ? 'Ảnh toàn thân + cận mặt (1–2 ảnh)'
                 : 'Ảnh reference';
   imageZone.querySelector('small').textContent = isFaceFusion
-    ? 'Chọn 1 ảnh headshot chính diện (hoặc 2–3 ảnh cùng người để lấy embedding trung bình)'
+    ? 'Chọn 1–9 ảnh chân dung: chế độ Tự động sẽ tự nhận dạng ai ra ai (A→A, B→B…), gộp ảnh cùng người & bỏ qua ảnh không có mặt'
     : isH3FaceRefinePlus
-      ? 'Chọn 1–3 ảnh rõ mặt (V1 hỗ trợ tới 3 góc mặt; V2 dùng chân dung/character sheet)'
+      ? '1 nhân vật: chọn 1–3 góc mặt · Nhiều nhân vật: tick "Nhiều nhân vật" và chọn 1–9 ảnh (mỗi ảnh 1 người)'
       : isH3FaceRestore
         ? 'Bỏ trống = tự track khuôn mặt lớn nhất · Chọn 1 ảnh để khoá đúng nhân vật khi có nhiều người'
         : isMiniMaxSwap
@@ -639,8 +670,8 @@ function updatePreset() {
     minimax_h3_ref2va_8step_sol_fp16: ['MiniMax H3 Ref2VA · 8 steps Nét (Sol-Attn + VAE FP16 + Audio)', 'Kết hợp LightX2V 8-step v1.1 (768p) + Sol-Attn (giữ full dense ở 2 block đầu & 2 block cuối "0, 1, 48, 49") + Video VAE FP16 gốc (không cắt token ref, chroma_subsampling=none) để giữ bàn tay, răng, môi sắc nét mà vẫn nhanh hơn Turbo 8-step thuần. Hỗ trợ --guide-first, Realism LoRA và Auto-upscale.'],
     minimax_h3_ref2va: ['MiniMax H3 Ref2VA · 20 steps + Audio', 'Khoá nhân vật, chuyển động & giọng chất lượng cao (20 steps + SageAttention). Chọn tối đa 9 ảnh (<Picture N>), 3 video (<Video N>) và 3 audio (<Audio N>).'],
     minimax_h3_character_swap: ['MiniMax H3 Character Swap · Giữ đồ vật + Audio', 'Chọn 1–9 ảnh nhân vật (<Picture 1>…) và 1 video gốc. Tự cắt/chuẩn hoá 24 fps, giữ tỷ lệ video gốc, nạp Character Swap LoRA v1.1 + DMD 8-step Turbo và giữ âm thanh gốc.'],
-    h3_facerefine_plus: ['H3 FaceRefine Plus · V1 / V2 (Standalone)', 'Chọn 1–10 video và 1–3 ảnh chân dung tham chiếu (<Picture 1>..3). Tự cài ComfyUI-H3-FaceRefine + ComfyUI-H3-FaceRefine-Plus và chạy đồ thị node gốc của ComfyUI: Mode V1 (3 ảnh ref + Stitch Plus + Flow Lock + Tone Match) hoặc Mode V2 (SAM3 mask riêng vùng mặt / mặt+tóc + FaceMaskToLatent). Tự dùng prompt cận mặt chuẩn, không cần nhập Prompt.'],
-    [faceFusionPreset]: ['FaceFusion HyperSwap 256 · Phục hồi mặt siêu nhanh (CUDA)', 'Chọn 1–10 video (nên chạy sau RelayVSR X2 / RTX VSR) và 1–3 ảnh chân dung rõ mặt. Tự tạo venv riêng tại /workspace/facefusion (không ảnh hưởng ComfyUI), chạy HyperSwap 256 + XSeg occlusion + GFPGAN/GPEN trên GPU NVIDIA (~15–50s/clip 10s) và giữ nguyên audio gốc.'],
+    h3_facerefine_plus: ['H3 FaceRefine Plus · V1 / V2 (Standalone)', 'Chọn 1–10 video và 1–9 ảnh chân dung tham chiếu. Khoá đúng nhân vật bằng InsightFace; hỗ trợ Mode V1 (Stitch Plus + Flow Lock + Tone Match), Mode V2 (SAM3 mask riêng vùng mặt / mặt+tóc) và chế độ Nhiều nhân vật chạy tuần tự từng người.'],
+    [faceFusionPreset]: ['FaceFusion HyperSwap 256 · Phục hồi mặt đa nhân vật siêu nhanh (CUDA)', 'Chọn 1–10 video (nên chạy sau RelayVSR X2 / RTX VSR) và 1–9 ảnh chân dung. Tự quét & khớp danh tính từng nhân vật trong video (A→A, B→B…, bỏ ảnh nền/đồ vật), tự siết ngưỡng chống nhầm mặt rồi chạy lần lượt từng pass HyperSwap 256 + XSeg + GFPGAN/GPEN (~15–50s/pass) và giữ nguyên audio gốc.'],
     seedvr2_upscale: ['SeedVR2 Upscale · Native ComfyUI + Audio', 'Chọn từ 1 đến 10 video. Mặc định dùng seedvr2_7b_int8_convrot (chạy vừa L4 22 GB VRAM), tự chia temporal chunk tránh OOM, chỉnh màu LAB và giữ nguyên FPS + audio gốc.'],
     flashvsr_upscale: ['FlashVSR v1.1 · Tiny Long + Audio', 'Chọn từ 1 đến 10 video (tối thiểu 21 frame). Mặc định dùng Tiny Long (streaming low-VRAM cho L4) ở 4x rồi đưa về 1080p, bật tiling + color fix và giữ nguyên FPS + audio gốc.'],
     relayvsr_x2_int8_convrot: ['RelayVSR X2 · INT8 ConvRot (ComfyUI Native)', 'Chọn từ 1 đến 10 video (tối ưu cho video MiniMax H3 768×1344 → 1536×2688). Dùng node native RelayVSRConditioning + VSRDecode (1 step, euler/simple, CFG 1.0), giữ nguyên FPS + audio gốc, tuỳ chọn Lanczos về 1080p.'],
@@ -680,6 +711,7 @@ codecopsdPruning?.addEventListener('change', syncMiniMaxCommand);
 codecopsdSolAttn?.addEventListener('change', syncMiniMaxCommand);
 codecopsdKeepAudio?.addEventListener('change', syncMiniMaxCommand);
 codecopsdFaceFusion?.addEventListener('change', syncMiniMaxCommand);
+codecopsdFaceFusionMode?.addEventListener('change', syncMiniMaxCommand);
 swapDuration?.addEventListener('change', syncSwapCommand);
 swapStart?.addEventListener('input', syncSwapCommand);
 swapResolution.addEventListener('change', () => syncMiniMaxResolution(swapResolution.value));
@@ -725,6 +757,11 @@ h3frV2Enhance?.addEventListener('change', () => {
   }
   syncH3FaceRefinePlusCommand();
 });
+h3frMultiPerson?.addEventListener('change', syncH3FaceRefinePlusCommand);
+ffIdentityMode?.addEventListener('change', syncFaceFusionCommand);
+ffMatchThreshold?.addEventListener('change', syncFaceFusionCommand);
+ffReferenceDistance?.addEventListener('change', syncFaceFusionCommand);
+ffSkipExtremeProfile?.addEventListener('change', syncFaceFusionCommand);
 ffSwapperModel?.addEventListener('change', syncFaceFusionCommand);
 ffPixelBoost?.addEventListener('change', syncFaceFusionCommand);
 ffEnhancerModel?.addEventListener('change', syncFaceFusionCommand);
@@ -1064,9 +1101,12 @@ form.addEventListener('submit', async (event) => {
   const isFaceFusion = modelPreset.value === faceFusionPreset;
   if (isRtxVsr && (videos < 1 || videos > 10)) return showFormError('NVIDIA RTX VSR cần từ 1 đến 10 video.');
   if (isH3FaceRefinePlus && (videos < 1 || videos > 10)) return showFormError('H3 FaceRefine Plus cần từ 1 đến 10 video.');
-  if (isH3FaceRefinePlus && (images < 1 || images > 3)) return showFormError('H3 FaceRefine Plus cần từ 1 đến 3 ảnh chân dung tham chiếu (<Picture 1>..3).');
+  const h3frMaxImages = h3frMultiPerson?.checked ? 9 : 3;
+  if (isH3FaceRefinePlus && (images < 1 || images > h3frMaxImages)) {
+    return showFormError(`H3 FaceRefine Plus cần từ 1 đến ${h3frMaxImages} ảnh chân dung tham chiếu (<Picture 1>..${h3frMaxImages}).`);
+  }
   if (isFaceFusion && (videos < 1 || videos > 10)) return showFormError('FaceFusion HyperSwap 256 cần từ 1 đến 10 video.');
-  if (isFaceFusion && (images < 1 || images > 3)) return showFormError('FaceFusion HyperSwap 256 cần từ 1 đến 3 ảnh chân dung nguồn.');
+  if (isFaceFusion && (images < 1 || images > 9)) return showFormError('FaceFusion HyperSwap 256 cần từ 1 đến 9 ảnh chân dung nguồn.');
   if (!images && !videos && !installOnly && !isMiniMaxRun) return showFormError('Chọn ít nhất một ảnh hoặc video reference.');
   if (isSeedvr2 && (videos < 1 || videos > 10)) return showFormError('SeedVR2 Upscale cần từ 1 đến 10 video.');
   if (isFlashvsr && (videos < 1 || videos > 10)) return showFormError('FlashVSR Upscale cần từ 1 đến 10 video.');

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -435,6 +436,108 @@ class H3FaceRefinePlusPipelineTest(unittest.TestCase):
             self.assertEqual(run_once("job-v1", "v1", b"out-v1"), b"out-v1")
             self.assertEqual(run_once("job-v2", "v2_face", b"out-v2"), b"out-v2")
             self.assertEqual(list((comfyui / "output" / "gpu-cloud-runner").iterdir()), [])
+
+    def test_identity_reference_wired_and_multi_person_chains_passes(self):
+        obj_info = json.loads(json.dumps(SAMPLE_OBJECT_INFO))
+        obj_info["H3FaceTrackCrop"]["input"]["optional"] = {
+            "identity_reference": ["IMAGE"],
+            "identity_track": ["BOOLEAN", {"default": False}],
+            "identity_threshold": ["FLOAT", {"default": 0.35}],
+            "identity_model": [["insightface", "none"]],
+        }
+        graph = H3FR.build_facerefine_plus_api_prompt(
+            object_info=obj_info,
+            video_name="clip.mp4",
+            output_prefix="gpu-cloud-runner/job-id/item",
+            precision="int8",
+            turbo_steps=4,
+            mode="v1",
+            identity_ref_names=["char_a.png"],
+            seed=7,
+            has_audio=True,
+        )
+        self.assertEqual(graph["30"]["inputs"]["identity_reference"], ["20", 0])
+        self.assertTrue(graph["30"]["inputs"]["identity_track"])
+        self.assertEqual(graph["30"]["inputs"]["identity_model"], "insightface")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            comfyui = tmp_path / "ComfyUI"
+            (comfyui / "input").mkdir(parents=True)
+            (comfyui / "output").mkdir(parents=True)
+            out_dir = tmp_path / "job-multi" / "output"
+            out_dir.mkdir(parents=True)
+            vid = out_dir / "scene.mp4"
+            vid.write_bytes(b"scene-in")
+            ref_a = out_dir / "char_a.png"
+            ref_b = out_dir / "char_b.png"
+            ref_a.write_bytes(b"png-a")
+            ref_b.write_bytes(b"png-b")
+            metrics = {
+                "width": 1344,
+                "height": 768,
+                "fps": 24.0,
+                "frame_count": 120,
+                "duration_seconds": 5.0,
+                "has_audio": True,
+            }
+
+            class FakeProc:
+                def poll(self):
+                    return None
+
+            seen_prompts = []
+
+            def fake_run_api(_port, api_prompt, **_kwargs):
+                seen_prompts.append(api_prompt)
+                prefix = api_prompt["81"]["inputs"]["filename_prefix"]
+                out_file = comfyui / "output" / f"{prefix}_00001_.mp4"
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_bytes(f"pass-{len(seen_prompts)}".encode("utf-8"))
+
+            args = H3FR.parse_args([
+                "--comfyui", str(comfyui),
+                "--inputs", str(vid),
+                "--identity-refs", str(ref_a), str(ref_b),
+                "--multi-person",
+                "--output-dir", str(out_dir),
+                "--mode", "v1",
+                "--seed", "42",
+            ])
+            with patch.object(
+                H3FR,
+                "ensure_facerefine_plus_environment",
+                return_value={
+                    "precision": "int8",
+                    "cuda_info": {"vram_gib": 22.0},
+                    "sageattention": True,
+                    "models": [],
+                    "cold_start": False,
+                },
+            ), patch.object(H3FR.installer, "detect_system_ram_gib", return_value=52.0), patch.object(
+                H3FR.relayvsr, "verify_available_vram", return_value={"used_mib": 10.0}
+            ), patch.object(H3FR.h3, "reserve_port", return_value=8193), patch.object(
+                H3FR.h3, "start_comfyui", return_value=(FakeProc(), None)
+            ), patch.object(
+                H3FR, "fetch_comfyui_object_info", return_value=obj_info
+            ), patch.object(
+                H3FR.h3, "run_api_prompt", side_effect=fake_run_api
+            ), patch.object(
+                H3FR.relayvsr, "probe_video_metrics", return_value=metrics
+            ), patch.object(H3FR.relayvsr, "release_comfyui_memory"), patch.object(
+                H3FR.h3, "stop_comfyui"
+            ):
+                report = H3FR.run_facerefine_plus(args, [vid], [ref_a, ref_b], comfyui, out_dir, {})
+
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertTrue(report["multi_person"])
+            self.assertEqual(len(report["videos"][0]["passes"]), 2)
+            self.assertEqual((out_dir / report["outputs"][0]).read_bytes(), b"pass-2")
+            # Pass 1 uses ref1, Pass 2 uses ref2, each wired into H3FaceTrackCrop.identity_reference.
+            self.assertIn("-ref1.png", seen_prompts[0]["20"]["inputs"]["image"])
+            self.assertIn("-ref2.png", seen_prompts[1]["20"]["inputs"]["image"])
+            self.assertEqual(seen_prompts[0]["30"]["inputs"]["identity_reference"], ["20", 0])
+            self.assertEqual(seen_prompts[1]["30"]["inputs"]["identity_reference"], ["20", 0])
 
 
 if __name__ == "__main__":

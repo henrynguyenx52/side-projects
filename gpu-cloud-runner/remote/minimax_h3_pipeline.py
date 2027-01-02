@@ -1401,6 +1401,12 @@ def parse_args():
     parser.add_argument("--upscale-rtx-size", choices=["short-edge", "portrait", "2x"], default="short-edge")
     parser.add_argument("--upscale-rtx-sharpen", action="store_true")
     parser.add_argument("--facefusion-hyperswap", action="store_true")
+    parser.add_argument(
+        "--facefusion-identity-mode",
+        choices=["auto", "multi", "single"],
+        default="auto",
+        help="Chế độ khớp mặt khi bật --facefusion-hyperswap (auto: tự nhận dạng nhiều nhân vật & bỏ ảnh nền/đồ vật)",
+    )
     return parser.parse_args()
 
 
@@ -1802,14 +1808,20 @@ def main():
             ff_stage_dir = output_dir / ".facefusion_stage"
             ff_stage_dir.mkdir(parents=True, exist_ok=True)
             try:
+                ff_mode = str(args.facefusion_identity_mode or "auto")
+                ff_sources = [str(image_paths[0])] if ff_mode == "single" else [str(path) for path in image_paths]
                 ff_argv = [
                     "--inputs",
                     *[str(path) for path in ff_input_videos],
                     "--source-paths",
-                    str(image_paths[0]),
+                    *ff_sources,
+                    "--identity-mode",
+                    ff_mode,
                     "--output-dir",
                     str(ff_stage_dir),
                 ]
+                if ff_mode != "single":
+                    ff_argv.append("--allow-unmatched")
                 with installer.record_stage(timings, "facefusion_hyperswap"):
                     facefusion_report = facefusion_hyperswap.main(ff_argv)
                 for ff_name in facefusion_report.get("outputs", []):
@@ -1870,6 +1882,7 @@ def main():
             "upscale_preset": args.upscale_preset,
             "upscale_report": upscale_report,
             "facefusion_hyperswap": bool(args.facefusion_hyperswap),
+            "facefusion_identity_mode": args.facefusion_identity_mode if args.facefusion_hyperswap else None,
             "facefusion_report": facefusion_report,
             "outputs": outputs,
             "timings_seconds": timings,

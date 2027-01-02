@@ -456,6 +456,28 @@ test('normalizeVideoApiModel and buildMiniMaxH3CommandTemplate support sharp 8-s
     facefusionHyperswap: true,
   });
   assert.match(codecopsdWithFaceFusion, /--codecopsd-extra .*--facefusion-hyperswap --output-dir/);
+
+  const codecopsdWithFaceFusionMulti = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    facefusionHyperswap: true,
+    facefusionIdentityMode: 'multi',
+  });
+  assert.match(
+    codecopsdWithFaceFusionMulti,
+    /--codecopsd-extra .*--facefusion-hyperswap --facefusion-identity-mode multi --output-dir/,
+  );
+
+  const codecopsdWithFaceFusionSingle = buildMiniMaxH3CommandTemplate({
+    task: 'ref2va',
+    codecopsdExtra: true,
+    facefusionHyperswap: true,
+    facefusionIdentityMode: 'single',
+  });
+  assert.match(
+    codecopsdWithFaceFusionSingle,
+    /--codecopsd-extra .*--facefusion-hyperswap --facefusion-identity-mode single --output-dir/,
+  );
 });
 
 test('buildSshControlPath produces short deterministic socket paths under /tmp', () => {

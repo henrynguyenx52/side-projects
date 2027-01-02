@@ -230,6 +230,7 @@ export function buildMiniMaxH3CommandTemplate({
   generateAudio = true,
   keepVideoAudio = false,
   facefusionHyperswap = false,
+  facefusionIdentityMode = 'auto',
   precision = 'auto',
   ref2vaModel = 'base',
   ratio = '',
@@ -305,7 +306,12 @@ export function buildMiniMaxH3CommandTemplate({
       }
       if (!gpuVideoEncode) parts.push('--no-gpu-encode');
       if (!generateAudio) parts.push('--no-audio');
-      if (facefusionHyperswap) parts.push('--facefusion-hyperswap');
+      if (facefusionHyperswap) {
+        parts.push('--facefusion-hyperswap');
+        if (['auto', 'multi', 'single'].includes(facefusionIdentityMode) && facefusionIdentityMode !== 'auto') {
+          parts.push(`--facefusion-identity-mode ${facefusionIdentityMode}`);
+        }
+      }
     } else {
       parts.push(`--ref-size ${cleanRefSize}`);
       if (sharp8Step && !solAttn) parts.push('--no-sol-attn');

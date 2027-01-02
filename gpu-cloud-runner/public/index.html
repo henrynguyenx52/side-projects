@@ -341,8 +341,15 @@
               </label>
               <label class="aigc-option">
                 <input type="checkbox" id="codecopsd-facefusion-hyperswap" />
-                <span><strong>Phục hồi mặt bằng FaceFusion HyperSwap 256</strong><small>Tự động chạy HyperSwap 256 +
-                    XSeg + GFPGAN 1.4 theo &lt;Picture 1&gt; sau khi tạo (hoặc sau Auto-upscale nếu có).</small></span>
+                <span><strong>Phục hồi mặt bằng FaceFusion HyperSwap 256</strong><small>Tự động quét &amp; khớp danh tính từng nhân vật (A→A, B→B…, tự bỏ ảnh nền/đồ vật), chạy HyperSwap 256 + XSeg + GFPGAN 1.4 sau khi tạo (hoặc sau Auto-upscale).</small></span>
+              </label>
+              <label class="field hidden" id="codecopsd-facefusion-mode-wrap">
+                <span>Chế độ nhận dạng nhân vật (HyperSwap 256)</span>
+                <select id="codecopsd-facefusion-mode">
+                  <option value="auto" selected>Tự động nhiều nhân vật (A→A, B→B · tự bỏ ảnh không có mặt)</option>
+                  <option value="multi">Nhiều nhân vật tách riêng (mỗi ảnh có mặt = 1 nhân vật)</option>
+                  <option value="single">Chỉ 1 nhân vật · lấy duy nhất &lt;Picture 1&gt;</option>
+                </select>
               </label>
             </div>
           </div>
@@ -607,8 +614,40 @@
               <input type="checkbox" id="h3fr-v2-enhance" />
               <span><strong>V2 Perfect Enhance (DifferentialDiffusion + VOSR2 1x)</strong><small>Áp dụng cho Mode V2: thêm DifferentialDiffusion làm mượt biên mask SAM 3.1 và pass 2 VOSR2 (1x wavelet) làm nét viền môi, mắt, răng trước khi ghép (lần đầu tải ~7 GB VOSR2).</small></span>
             </label>
+            <label class="aigc-option">
+              <input type="checkbox" id="h3fr-multi-person" />
+              <span><strong>Nhiều nhân vật (chạy tuần tự từng người bằng InsightFace)</strong><small>Mỗi ảnh tham chiếu (&lt;Picture 1&gt;..9) là 1 nhân vật riêng: tự khoá đúng khuôn mặt đó bằng InsightFace và chạy từng pass nối tiếp trên cùng video.</small></span>
+            </label>
           </div>
           <div class="minimax-options hidden" id="facefusion-options">
+            <label class="field">
+              <span>Chế độ nhận dạng nhân vật (Identity Matching)</span>
+              <select id="ff-identity-mode">
+                <option value="auto" selected>Tự động nhiều nhân vật (A→A, B→B · tự gộp ảnh cùng người &amp; bỏ ảnh nền)</option>
+                <option value="multi">Nhiều nhân vật tách riêng (mỗi ảnh có mặt = 1 nhân vật riêng)</option>
+                <option value="single">1 nhân vật · Gộp toàn bộ ảnh nguồn (chế độ cũ)</option>
+              </select>
+            </label>
+            <label class="field" id="ff-match-threshold-wrap">
+              <span>Ngưỡng khớp khuôn mặt (Match Threshold)</span>
+              <select id="ff-match-threshold">
+                <option value="0.65">0.65 · Chặt hơn (ít nhầm khi nhiều người giống nhau)</option>
+                <option value="0.72" selected>0.72 · Cân bằng (Khuyên dùng cho video H3 768p)</option>
+                <option value="0.80">0.80 · Thoáng hơn (khi mặt gốc trong video bị mờ mạnh)</option>
+              </select>
+            </label>
+            <label class="field" id="ff-reference-distance-wrap">
+              <span>Độ rộng bám mặt khi quay đầu (Reference Distance)</span>
+              <select id="ff-reference-distance">
+                <option value="0.30">0.30 · Chặt (an toàn khi các nhân vật giống nhau)</option>
+                <option value="0.40" selected>0.40 · Cân bằng (bám mượt góc nghiêng · tự siết chống nhầm)</option>
+                <option value="0.50">0.50 · Bám mạnh khi quay nghiêng sâu</option>
+              </select>
+            </label>
+            <label class="aigc-option" id="ff-skip-profile-wrap">
+              <input type="checkbox" id="ff-skip-extreme-profile" checked />
+              <span><strong>Bỏ qua nhân vật chỉ quay ngang ~85° (chống nhấp nháy)</strong><small>Nếu nhân vật chỉ xuất hiện ở góc nghiêng cực sâu (che mất 1 mắt), tự giữ nguyên mặt gốc thay vì ép swap 2D gây chớp.</small></span>
+            </label>
             <label class="field">
               <span>Model HyperSwap 256</span>
               <select id="ff-swapper-model">
@@ -627,18 +666,20 @@
             <label class="field">
               <span>Face Enhancer (làm nét mắt / răng / da)</span>
               <select id="ff-enhancer-model">
-                <option value="gfpgan_1.4" selected>GFPGAN 1.4 · Tự nhiên, nhanh</option>
-                <option value="gpen_bfr_512">GPEN BFR 512 · Chi tiết cao hơn</option>
+                <option value="gpen_bfr_512" selected>GPEN BFR 512 · Nét rõ &amp; tự nhiên (Khuyên dùng)</option>
+                <option value="gpen_bfr_1024">GPEN BFR 1024 · Rất nét cho cảnh cận 1080p/2K</option>
+                <option value="gfpgan_1.4">GFPGAN 1.4 · Mềm nhẹ, nhanh</option>
+                <option value="codeformer">CodeFormer · Phục hồi mặt mờ nặng</option>
                 <option value="none">Tắt · Chỉ chạy HyperSwap 256</option>
               </select>
             </label>
             <label class="field" id="ff-enhancer-blend-wrap">
               <span>Độ trộn Face Enhancer</span>
               <select id="ff-enhancer-blend">
-                <option value="35">35% · Nhẹ, hoà sát độ nét phần thân</option>
-                <option value="45" selected>45% · Cân bằng (Khuyên dùng)</option>
-                <option value="60">60% · Nét rõ hơn</option>
+                <option value="45">45% · Nhẹ, giữ gần độ nét phần thân</option>
+                <option value="65" selected>65% · Nét rõ &amp; cân bằng (Khuyên dùng)</option>
                 <option value="80">80% · Nét mạnh</option>
+                <option value="95">95% · Nét tối đa</option>
               </select>
             </label>
             <label class="field">

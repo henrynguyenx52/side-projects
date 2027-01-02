@@ -850,6 +850,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
     const generateAudio = req.body?.generateAudio !== false && req.body?.generateAudio !== 'false';
     const keepVideoAudio = req.body?.keepVideoAudio === true || req.body?.keepVideoAudio === 'true';
     const facefusionHyperswap = req.body?.facefusionHyperswap === true || req.body?.facefusionHyperswap === 'true';
+    const facefusionIdentityMode = req.body?.facefusionIdentityMode ?? 'auto';
     const startSeconds = req.body?.start ?? 0;
     const upscalePreset = req.body?.upscalePreset ?? 'none';
     const upscaleShortEdge = req.body?.upscaleShortEdge ?? 0;
@@ -891,6 +892,7 @@ app.post('/api/v1/video/generations', async (req, res) => {
       generateAudio,
       keepVideoAudio,
       facefusionHyperswap,
+      facefusionIdentityMode,
       precision,
       ref2vaModel,
       ratio,
@@ -1046,11 +1048,11 @@ app.post('/api/jobs', upload.fields([{ name: 'images', maxCount: 10 }, { name: '
     if (preset === rtxVsrPreset && (!req.files?.videos?.length || req.files?.images?.length || req.files?.audios?.length)) {
       throw new Error('NVIDIA RTX VSR chỉ nhận từ 1 đến 10 video');
     }
-    if (isH3FaceRefinePlus && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length < 1 || (req.files?.images || []).length > 3 || req.files?.audios?.length)) {
-      throw new Error('H3 FaceRefine Plus cần 1–10 video và 1–3 ảnh chân dung tham chiếu (<Picture 1>..3)');
+    if (isH3FaceRefinePlus && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length < 1 || (req.files?.images || []).length > 9 || req.files?.audios?.length)) {
+      throw new Error('H3 FaceRefine Plus cần 1–10 video và 1–9 ảnh chân dung tham chiếu (<Picture 1>..9)');
     }
-    if (isFaceFusion && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length < 1 || (req.files?.images || []).length > 3 || req.files?.audios?.length)) {
-      throw new Error('FaceFusion HyperSwap 256 cần 1–10 video và 1–3 ảnh chân dung nguồn');
+    if (isFaceFusion && ((req.files?.videos || []).length < 1 || (req.files?.videos || []).length > 10 || (req.files?.images || []).length < 1 || (req.files?.images || []).length > 9 || req.files?.audios?.length)) {
+      throw new Error('FaceFusion HyperSwap 256 cần 1–10 video và 1–9 ảnh chân dung nguồn');
     }
     if (scail2V53Presets.includes(preset)) {
       const imageCount = (req.files?.images || []).length;

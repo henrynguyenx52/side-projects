@@ -1245,16 +1245,78 @@ class MiniMaxH3CodecOPSDExtraTest(unittest.TestCase):
             self.assertIn(str((out_dir / raw_mp4.name).resolve()), ff_argv)
             src_idx = ff_argv.index("--source-paths")
             self.assertEqual(ff_argv[src_idx + 1], str(ref1.resolve()))
-            self.assertNotIn(str(ref2.resolve()), ff_argv)
+            # Default identity mode is 'auto': pass all refs so multiple characters can be matched & non-face refs skipped.
+            self.assertEqual(ff_argv[src_idx + 2], str(ref2.resolve()))
+            self.assertEqual(ff_argv[ff_argv.index("--identity-mode") + 1], "auto")
+            self.assertIn("--allow-unmatched", ff_argv)
 
             report = json.loads((out_dir / "run-report.json").read_text(encoding="utf-8"))
             self.assertTrue(report["facefusion_hyperswap"])
+            self.assertEqual(report["facefusion_identity_mode"], "auto")
             self.assertEqual(
                 report["outputs"],
                 [raw_mp4.name, "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001_hyperswap256.mp4"],
             )
             self.assertEqual(report["facefusion_report"]["method"], "facefusion_hyperswap")
             self.assertTrue((out_dir / "facefusion-run-report.json").is_file())
+
+            # When --facefusion-identity-mode single is set, pass only <Picture 1> without --allow-unmatched.
+            out_dir_single = tmp_path / "job_single" / "out"
+            raw_mp4_single = comfy_dir / "output" / "gpu-cloud-runner" / "job_single" / "MINIMAX_H3_REF2VA_CODECOPSD_EXTRA_00001.mp4"
+            raw_mp4_single.parent.mkdir(parents=True, exist_ok=True)
+            raw_mp4_single.write_bytes(b"raw")
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "minimax_h3_pipeline.py",
+                    "--comfyui",
+                    str(comfy_dir),
+                    "--output-dir",
+                    str(out_dir_single),
+                    "--task",
+                    "ref2va",
+                    "--codecopsd-extra",
+                    "--images",
+                    str(ref1),
+                    str(ref2),
+                    "--width",
+                    "640",
+                    "--height",
+                    "1152",
+                    "--facefusion-hyperswap",
+                    "--facefusion-identity-mode",
+                    "single",
+                ],
+            ), patch.object(
+                INSTALLER,
+                "install_all",
+                return_value={"precision": "int8", "sageattention": True, "cuda_info": {"vram_gib": 24.0}},
+            ), patch.object(
+                PIPELINE, "reserve_port", return_value=8199
+            ), patch.object(
+                PIPELINE, "start_comfyui", return_value=("proc", None)
+            ), patch.object(
+                PIPELINE, "run_api_prompt"
+            ), patch.object(
+                PIPELINE, "stop_comfyui"
+            ), patch.object(
+                PIPELINE, "find_outputs", return_value=[raw_mp4_single]
+            ), patch.object(
+                relayvsr, "release_comfyui_memory"
+            ), patch.object(
+                relayvsr, "release_local_cuda_cache"
+            ), patch.object(
+                facefusion, "main", side_effect=fake_ff_main
+            ) as mock_ff_single:
+                PIPELINE.main()
+
+            ff_single_argv = mock_ff_single.call_args.args[0]
+            s_idx = ff_single_argv.index("--source-paths")
+            self.assertEqual(ff_single_argv[s_idx + 1], str(ref1.resolve()))
+            self.assertNotIn(str(ref2.resolve()), ff_single_argv)
+            self.assertEqual(ff_single_argv[ff_single_argv.index("--identity-mode") + 1], "single")
+            self.assertNotIn("--allow-unmatched", ff_single_argv)
 
             # When auto-upscale is also enabled, FaceFusion must run on the upscaled video.
             out_dir_up = tmp_path / "job_up" / "out"

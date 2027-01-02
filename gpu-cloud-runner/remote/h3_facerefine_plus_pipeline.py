@@ -645,21 +645,30 @@ def build_facerefine_plus_api_prompt(
         ref_node_ids.append(node_id)
 
     # Node 30: H3FaceTrackCrop
+    track_links = [
+        (("images", "video_frames", "frames"), ["11", 0], {"IMAGE"}),
+    ]
+    if ref_node_ids:
+        track_links.append((("identity_reference", "identity_image", "ref_image"), [ref_node_ids[0], 0], {"IMAGE"}))
     track_inputs = _populate_node_inputs(
         track_spec,
-        links=[
-            (("images", "video_frames", "frames"), ["11", 0], {"IMAGE"}),
-        ],
+        links=track_links,
         scalars=[
             (("canvas_size", "crop_size", "target_size"), cfg["canvas_size"]),
             (("canvas_width", "crop_width", "width"), cfg["canvas_size"]),
             (("canvas_height", "crop_height", "height"), cfg["canvas_size"]),
             (("crop_factor", "bbox_crop_factor", "face_crop_factor"), cfg["crop_factor"]),
+            (("identity_track",), True),
+            (("identity_threshold",), 0.28),
         ],
         combos=[
             (
                 ("detector", "bbox_detector", "face_detector", "detector_model"),
                 [FACE_YOLO_M_NAME, FACE_YOLO_N_NAME, "face_yolov8m", "face_yolov8n"],
+            ),
+            (
+                ("identity_model",),
+                ["insightface"],
             ),
         ],
     )
@@ -1036,77 +1045,112 @@ def run_facerefine_plus(args, input_videos, identity_images, comfyui, output_dir
             )
             object_info = fetch_comfyui_object_info(port)
 
+        multi_person = bool(getattr(args, "multi_person", False))
+        active_identity_images = identity_images[:9] if multi_person else identity_images[:3]
         staged_ref_names = []
-        for ref_idx, ref_path in enumerate(identity_images[:3], 1):
+        for ref_idx, ref_path in enumerate(active_identity_images, 1):
             ref_name = f"gpu-cloud-runner-{job_tag}-ref{ref_idx}{ref_path.suffix.lower() or '.png'}"
             ref_dest = comfy_input_root / ref_name
             shutil.copy2(ref_path, ref_dest)
             copied_inputs.append(ref_dest)
             staged_ref_names.append(ref_name)
 
+        # In multi-person mode, run one sequential pass per portrait locked via H3FaceTrackCrop identity_reference.
+        pass_ref_groups = (
+            [[ref_name] for ref_name in staged_ref_names]
+            if (multi_person and len(staged_ref_names) > 1)
+            else [staged_ref_names]
+        )
+
         total_videos = len(input_videos)
         with installer.record_stage(timings, "facerefine_plus"):
             for idx, src_path in enumerate(input_videos, 1):
                 src_metrics = relayvsr.probe_video_metrics(src_path)
-                input_name = f"gpu-cloud-runner-{job_tag}-h3fr{idx}{src_path.suffix.lower() or '.mp4'}"
-                comfy_in = comfy_input_root / input_name
-                shutil.copy2(src_path, comfy_in)
-                copied_inputs.append(comfy_in)
-
-                rel_dir = Path("gpu-cloud-runner") / job_tag / f"h3fr_item_{idx:02d}"
-                shutil.rmtree(comfyui / "output" / rel_dir, ignore_errors=True)
                 enhance_suffix = "_v2enhance" if cfg["v2_enhance"] else ""
-                api_prompt = build_facerefine_plus_api_prompt(
-                    object_info=object_info,
-                    video_name=input_name,
-                    output_prefix=(rel_dir / f"{src_path.stem}_h3fr_{args.mode}{enhance_suffix}").as_posix(),
-                    precision=precision,
-                    turbo_steps=args.turbo_steps,
-                    mode=args.mode,
-                    identity_ref_names=staged_ref_names,
-                    prompt=args.prompt,
-                    seed=seed,
-                    has_audio=src_metrics["has_audio"],
-                    denoise=cfg["denoise"],
-                    canvas_size=cfg["canvas_size"],
-                    crop_factor=cfg["crop_factor"],
-                    flow_lock=cfg["flow_lock"],
-                    tone_match=cfg["tone_match"],
-                    v2_enhance=cfg["v2_enhance"],
-                    frame_count=src_metrics["frame_count"] or 243,
-                )
-                if idx == 1:
-                    (output_dir / "h3-facerefine-plus-api-prompt.json").write_text(
-                        json.dumps(api_prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                current_src = src_path
+                total_passes = len(pass_ref_groups)
+                video_wall_seconds = 0.0
+                peak_vram = 0.0
+                peak_ram = 0.0
+                pass_reports = []
+                latest_source = None
+
+                for pass_idx, pass_refs in enumerate(pass_ref_groups, 1):
+                    input_name = f"gpu-cloud-runner-{job_tag}-h3fr{idx}-p{pass_idx}{current_src.suffix.lower() or '.mp4'}"
+                    comfy_in = comfy_input_root / input_name
+                    shutil.copy2(current_src, comfy_in)
+                    copied_inputs.append(comfy_in)
+
+                    rel_dir = Path("gpu-cloud-runner") / job_tag / f"h3fr_item_{idx:02d}_pass_{pass_idx:02d}"
+                    shutil.rmtree(comfyui / "output" / rel_dir, ignore_errors=True)
+                    api_prompt = build_facerefine_plus_api_prompt(
+                        object_info=object_info,
+                        video_name=input_name,
+                        output_prefix=(rel_dir / f"{src_path.stem}_h3fr_{args.mode}{enhance_suffix}_p{pass_idx}").as_posix(),
+                        precision=precision,
+                        turbo_steps=args.turbo_steps,
+                        mode=args.mode,
+                        identity_ref_names=pass_refs,
+                        prompt=args.prompt,
+                        seed=seed,
+                        has_audio=src_metrics["has_audio"],
+                        denoise=cfg["denoise"],
+                        canvas_size=cfg["canvas_size"],
+                        crop_factor=cfg["crop_factor"],
+                        flow_lock=cfg["flow_lock"],
+                        tone_match=cfg["tone_match"],
+                        v2_enhance=cfg["v2_enhance"],
+                        frame_count=src_metrics["frame_count"] or 243,
+                    )
+                    if idx == 1 and pass_idx == 1:
+                        (output_dir / "h3-facerefine-plus-api-prompt.json").write_text(
+                            json.dumps(api_prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                        )
+
+                    step_slot = (idx - 1) * total_passes + (pass_idx - 1)
+                    base_pct = 50 + round((step_slot / max(1, total_videos * total_passes)) * 42)
+                    enhance_label = " + DiffDiff + VOSR2" if cfg["v2_enhance"] else ""
+                    pass_tag = f" · NV {pass_idx}/{total_passes}" if total_passes > 1 else ""
+                    emit_progress(
+                        base_pct,
+                        f"H3 FaceRefine Plus {args.mode.upper()}{enhance_label} ({idx}/{total_videos}{pass_tag}): {src_path.name} "
+                        f"(canvas={cfg['canvas_size']}, denoise={cfg['denoise']}, {args.turbo_steps} steps, refs={len(pass_refs)})",
                     )
 
-                base_pct = 50 + round(((idx - 1) / max(1, total_videos)) * 42)
-                enhance_label = " + DiffDiff + VOSR2" if cfg["v2_enhance"] else ""
-                emit_progress(
-                    base_pct,
-                    f"H3 FaceRefine Plus {args.mode.upper()}{enhance_label} ({idx}/{total_videos}): {src_path.name} "
-                    f"(canvas={cfg['canvas_size']}, denoise={cfg['denoise']}, {args.turbo_steps} steps, refs={len(staged_ref_names)})",
-                )
+                    with relayvsr.ResourcePeakMonitor() as monitor:
+                        t_item = time.monotonic()
+                        try:
+                            h3.run_api_prompt(port, api_prompt, steps=int(args.turbo_steps), process=process)
+                        except Exception as error:
+                            if log_file is not None:
+                                log_file.flush()
+                            tail = comfy_log.read_text(encoding="utf-8", errors="replace")[-8000:] if comfy_log.is_file() else ""
+                            if relayvsr.is_cuda_oom_text(str(error)) or relayvsr.is_cuda_oom_text(tail):
+                                raise RuntimeError(
+                                    "H3 FaceRefine Plus gặp lỗi CUDA OOM. Thử giữ canvas_size=512 hoặc cắt ngắn clip.\n"
+                                    f"--- ComfyUI log tail ---\n{tail}"
+                                ) from error
+                            suffix = f"\n--- ComfyUI log tail ---\n{tail}" if tail else ""
+                            raise RuntimeError(f"{error}{suffix}") from error
+                        pass_wall = round(time.monotonic() - t_item, 3)
 
-                with relayvsr.ResourcePeakMonitor() as monitor:
-                    t_item = time.monotonic()
-                    try:
-                        h3.run_api_prompt(port, api_prompt, steps=int(args.turbo_steps), process=process)
-                    except Exception as error:
-                        if log_file is not None:
-                            log_file.flush()
-                        tail = comfy_log.read_text(encoding="utf-8", errors="replace")[-8000:] if comfy_log.is_file() else ""
-                        if relayvsr.is_cuda_oom_text(str(error)) or relayvsr.is_cuda_oom_text(tail):
-                            raise RuntimeError(
-                                "H3 FaceRefine Plus gặp lỗi CUDA OOM. Thử giữ canvas_size=512 hoặc cắt ngắn clip.\n"
-                                f"--- ComfyUI log tail ---\n{tail}"
-                            ) from error
-                        suffix = f"\n--- ComfyUI log tail ---\n{tail}" if tail else ""
-                        raise RuntimeError(f"{error}{suffix}") from error
-                    wall_seconds = round(time.monotonic() - t_item, 3)
+                    sources = h3.find_outputs(comfyui, rel_dir)
+                    latest_source = _pick_latest_output(sources)
+                    video_wall_seconds = round(video_wall_seconds + pass_wall, 3)
+                    peak_vram = max(peak_vram, monitor.peak_vram_mib)
+                    peak_ram = max(peak_ram, monitor.peak_ram_mib)
+                    pass_reports.append({
+                        "pass_index": pass_idx,
+                        "identity_refs": [
+                            active_identity_images[pass_idx - 1].name
+                            if total_passes > 1
+                            else p.name
+                            for p in (active_identity_images[:1] if total_passes > 1 else active_identity_images)
+                        ],
+                        "execution_seconds": pass_wall,
+                    })
+                    current_src = latest_source
 
-                sources = h3.find_outputs(comfyui, rel_dir)
-                latest_source = _pick_latest_output(sources)
                 dest_path = _unique_dest_path(output_dir, f"{src_path.stem}_h3fr_{args.mode}{enhance_suffix}.mp4")
                 shutil.copy2(latest_source, dest_path)
                 out_metrics = relayvsr.probe_video_metrics(dest_path)
@@ -1116,24 +1160,27 @@ def run_facerefine_plus(args, input_videos, identity_images, comfyui, output_dir
                     "output": dest_path.name,
                     "input_metrics": src_metrics,
                     "output_metrics": out_metrics,
-                    "execution_seconds": wall_seconds,
-                    "peak_vram_mib": monitor.peak_vram_mib,
-                    "peak_ram_mib": monitor.peak_ram_mib,
+                    "multi_person": multi_person,
+                    "passes": pass_reports,
+                    "execution_seconds": video_wall_seconds,
+                    "peak_vram_mib": peak_vram,
+                    "peak_ram_mib": peak_ram,
                 })
                 print(
                     f"Thu output H3 FaceRefine Plus ({args.mode}): {dest_path.name} "
                     f"({out_metrics['width']}×{out_metrics['height']}, "
-                    f"{wall_seconds:.2f}s, peak VRAM={monitor.peak_vram_mib:.0f} MiB)",
+                    f"{video_wall_seconds:.2f}s, peak VRAM={peak_vram:.0f} MiB)",
                     flush=True,
                 )
 
         return {
             "method": "h3_facerefine_plus",
             "mode": args.mode,
+            "multi_person": multi_person,
             "precision": precision,
             "turbo_steps": int(args.turbo_steps),
             "settings": cfg,
-            "identity_refs": [p.name for p in identity_images[:3]],
+            "identity_refs": [p.name for p in active_identity_images],
             "sageattention": sage_enabled,
             "ram_gib": ram_gib,
             "seed": seed,
@@ -1159,7 +1206,13 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Standalone H3 FaceRefine Plus (V1 & V2) for MiniMax H3 videos")
     parser.add_argument("--comfyui", default="/workspace/ComfyUI")
     parser.add_argument("--inputs", nargs="+", required=True, help="1–10 video cần phục hồi mặt")
-    parser.add_argument("--identity-refs", nargs="*", default=[], help="1–3 ảnh chân dung tham chiếu (<Picture 1>..3)")
+    parser.add_argument("--identity-refs", nargs="*", default=[], help="1–9 ảnh chân dung tham chiếu (<Picture 1>..9)")
+    parser.add_argument(
+        "--multi-person",
+        action="store_true",
+        default=False,
+        help="Mỗi ảnh tham chiếu là 1 nhân vật riêng: chạy tuần tự từng pass, khóa đúng người bằng InsightFace",
+    )
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--mode", choices=list(VALID_MODES), default=MODE_V1)
     parser.add_argument("--precision", choices=["auto", "int8", "fp8"], default="auto")
@@ -1195,7 +1248,10 @@ def main(argv=None):
             raise ValueError(f"File không phải video hợp lệ: {path.name}")
 
     identity_images = [Path(p).resolve() for p in (args.identity_refs or []) if p and str(p).strip()]
-    if not identity_images or len(identity_images) > 3:
+    max_refs = 9 if args.multi_person else 3
+    if not identity_images or len(identity_images) > max_refs:
+        if args.multi_person:
+            raise ValueError("H3 FaceRefine Plus (--multi-person) cần từ 1 đến 9 ảnh chân dung tham chiếu (<Picture 1>..9)")
         raise ValueError("H3 FaceRefine Plus cần từ 1 đến 3 ảnh chân dung tham chiếu (<Picture 1>..3)")
     for path in identity_images:
         if not path.is_file():
