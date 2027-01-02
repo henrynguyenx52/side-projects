@@ -69,7 +69,19 @@ class CompositeSceneTest(unittest.TestCase):
         paste_x, paste_y, new_w, new_h = meta["placement"]
         self.assertTrue(meta["touches_bottom"])
         self.assertEqual(paste_y + new_h, 928)
+        self.assertGreaterEqual(paste_y, 70)
         self.assertEqual(out.size, (512, 928))
+
+    def test_decontamination_suppresses_low_alpha_hair_haze(self):
+        h, w = 128, 128
+        crop_rgb = np.full((h, w, 3), [0.1, 0.08, 0.08], dtype=np.float64)
+        crop_alpha = np.zeros((h, w), dtype=np.float64)
+        # Solid core + 8px low-alpha smoky fringe (0.09)
+        crop_alpha[40:88, 40:88] = 1.0
+        crop_alpha[32:40, 40:88] = 0.09
+        _fg, alpha_final = MOD.decontaminate_and_refine(crop_rgb, crop_alpha, edge_erode=1)
+        self.assertEqual(float(alpha_final[32:39, 45:80].max()), 0.0)
+        self.assertGreater(float(alpha_final[50:78, 50:78].min()), 0.99)
 
     def test_harmonize_nudges_cool_subject_toward_warm_scene(self):
         fg = np.full((100, 100, 3), [0.5, 0.5, 0.6], dtype=np.float64)

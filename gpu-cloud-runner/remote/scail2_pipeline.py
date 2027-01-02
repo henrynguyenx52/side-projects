@@ -38,10 +38,124 @@ SCENE_LOAD_TITLE = "SCENE / BACKGROUND IMAGE | scene_image"
 SCENE_RESIZE_TITLE = "SCENE IMAGE | 1024 max, preserve original aspect"
 SCENE_SAM_BUILDER_TITLE = "SCENE REF SAM3 | cutout subject onto scene_image"
 SOL_ATTN_TITLE = "SOL-ATTN SPARSE ATTENTION | training-free speedup"
-DEFAULT_SOL_TAU = 1.0
+DEFAULT_SOL_TAU = 1.2
+DEFAULT_SOL_START_PERCENT = 0.0
+DEFAULT_SOL_END_PERCENT = 0.74
 DEFAULT_SOL_DENSE_BLOCKS = "0, 1, 38, 39"
 DEFAULT_SOL_MIN_TOKENS = 12288
 DEFAULT_SOL_EXTRA_TOKENS = 256
+SOL_ATTN_SINK_HOOK_FILENAME = "scail2_sol_attn_sinks.py"
+SOL_ATTN_SINK_HOOK_SOURCE = '''"""Expose SCAILWanModel reference tokens as exact Sol-Attn sinks in ComfyUI."""
+from __future__ import annotations
+
+import logging
+
+
+class _ScailSolLayout:
+    __slots__ = ("seq_len", "segments")
+
+    def __init__(self, ref_tokens: int, total_tokens: int):
+        self.seq_len = int(total_tokens)
+        self.segments = (
+            (0, int(ref_tokens), "ref"),
+            (int(ref_tokens), int(total_tokens), "video"),
+        )
+
+
+_LAYOUT_CACHE: dict[tuple[int, int], _ScailSolLayout] = {}
+
+
+def _get_layout(ref_tokens: int, total_tokens: int) -> _ScailSolLayout:
+    key = (int(ref_tokens), int(total_tokens))
+    layout = _LAYOUT_CACHE.get(key)
+    if layout is None:
+        layout = _ScailSolLayout(ref_tokens, total_tokens)
+        _LAYOUT_CACHE[key] = layout
+    return layout
+
+
+def _patch_tokens(tensor, patch_size) -> int:
+    if tensor is None or getattr(tensor, "ndim", 0) < 5:
+        return 0
+    pt, ph, pw = patch_size
+    return (
+        (int(tensor.shape[2]) // int(pt))
+        * (int(tensor.shape[3]) // int(ph))
+        * (int(tensor.shape[4]) // int(pw))
+    )
+
+
+def install_scail2_sol_attn_sink_patch() -> bool:
+    try:
+        import comfy.ldm.wan.model as wan_model
+    except Exception as exc:
+        logging.warning("[SCAIL2-SolSinks] Could not import comfy.ldm.wan.model: %s", exc)
+        return False
+
+    model_cls = getattr(wan_model, "SCAILWanModel", None)
+    original = getattr(model_cls, "forward_orig", None)
+    if model_cls is None or original is None:
+        return False
+    if getattr(original, "_gcr_sol_attn_sink_patch", False):
+        return True
+
+    def patched_forward_orig(
+        self,
+        x,
+        t,
+        context,
+        clip_fea=None,
+        freqs=None,
+        transformer_options=None,
+        pose_latents=None,
+        reference_latent=None,
+        ref_mask_latents=None,
+        sam_latents=None,
+        **kwargs,
+    ):
+        options = transformer_options if isinstance(transformer_options, dict) else {}
+        injected_layout = False
+        if reference_latent is not None and "minimax_h3_layout" not in options:
+            patch_size = getattr(self, "patch_size", (1, 2, 2))
+            ref_tokens = _patch_tokens(reference_latent, patch_size)
+            if ref_tokens > 0:
+                total_tokens = (
+                    ref_tokens
+                    + _patch_tokens(x, patch_size)
+                    + _patch_tokens(pose_latents, patch_size)
+                )
+                options["minimax_h3_layout"] = _get_layout(ref_tokens, total_tokens)
+                injected_layout = True
+        try:
+            return original(
+                self,
+                x,
+                t,
+                context,
+                clip_fea=clip_fea,
+                freqs=freqs,
+                transformer_options=options,
+                pose_latents=pose_latents,
+                reference_latent=reference_latent,
+                ref_mask_latents=ref_mask_latents,
+                sam_latents=sam_latents,
+                **kwargs,
+            )
+        finally:
+            if injected_layout:
+                options.pop("minimax_h3_layout", None)
+
+    patched_forward_orig._gcr_sol_attn_sink_patch = True
+    model_cls.forward_orig = patched_forward_orig
+    logging.info("[SCAIL2-SolSinks] Enabled exact Sol-Attn reference sinks for SCAILWanModel")
+    return True
+
+
+install_scail2_sol_attn_sink_patch()
+
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}
+'''
 OUTPUT_NODE_ID = 44
 MODEL_NODE_ID = 16
 TRIM_NODE_ID = 48
@@ -85,6 +199,8 @@ def parse_args():
     parser.add_argument("--sol-attn", action="store_true", default=False)
     parser.add_argument("--no-sol-attn", dest="sol_attn", action="store_false")
     parser.add_argument("--sol-tau", type=float, default=DEFAULT_SOL_TAU)
+    parser.add_argument("--sol-start-percent", type=float, default=DEFAULT_SOL_START_PERCENT)
+    parser.add_argument("--sol-end-percent", type=float, default=DEFAULT_SOL_END_PERCENT)
     parser.add_argument("--sol-dense-blocks", default=DEFAULT_SOL_DENSE_BLOCKS)
     parser.add_argument("--fast-fp8", action="store_true", default=False)
     parser.add_argument("--no-fast-fp8", dest="fast_fp8", action="store_false")
@@ -562,11 +678,45 @@ def configure_chunk_ffn(workflow, bypass=False):
         bypass_passthrough_node(workflow, chunk_node, input_name="model")
 
 
+def ensure_scail2_sol_attn_sink_hook(comfyui):
+    """Install lightweight ComfyUI hook so BlockSparseAttention preserves SCAIL2 reference sinks."""
+    custom_nodes_dir = Path(comfyui) / "custom_nodes"
+    if not custom_nodes_dir.is_dir():
+        return None
+    hook_path = custom_nodes_dir / SOL_ATTN_SINK_HOOK_FILENAME
+    existing = hook_path.read_text(encoding="utf-8") if hook_path.is_file() else None
+    if existing != SOL_ATTN_SINK_HOOK_SOURCE:
+        hook_path.write_text(SOL_ATTN_SINK_HOOK_SOURCE, encoding="utf-8")
+    return hook_path
+
+
+def configure_reference_resize(workflow, *, composited=False):
+    """Switch reference resize from lanczos to area when already cleanly composited to avoid hair ringing."""
+    if not composited:
+        return
+    resize_node = next(
+        (
+            node
+            for node in workflow.get("nodes", [])
+            if node.get("id") == REFERENCE_RESIZE_NODE_ID and node.get("type") == "ImageResizeKJv2"
+        ),
+        None,
+    )
+    if resize_node is None:
+        return
+    values = resize_node.get("widgets_values")
+    if isinstance(values, list) and len(values) >= 3 and values[2] == "lanczos":
+        values[2] = "area"
+        resize_node["title"] = "REFERENCE IMAGE | 1024 max, area anti-ringing"
+
+
 def configure_sol_attn(
     workflow,
     enable=False,
     *,
     tau=DEFAULT_SOL_TAU,
+    start_percent=DEFAULT_SOL_START_PERCENT,
+    end_percent=DEFAULT_SOL_END_PERCENT,
     dense_blocks=DEFAULT_SOL_DENSE_BLOCKS,
     min_tokens=DEFAULT_SOL_MIN_TOKENS,
     extra_tokens=DEFAULT_SOL_EXTRA_TOKENS,
@@ -650,8 +800,8 @@ def configure_sol_attn(
         "widgets_values": [
             "sol-attn",
             float(tau),
-            0.0,
-            1.0,
+            float(start_percent),
+            float(end_percent),
             str(dense_blocks),
             int(min_tokens),
             int(extra_tokens),
@@ -1363,11 +1513,14 @@ def patch_workflow(
     lightx2v_strength=None,
     sol_attn=False,
     sol_tau=DEFAULT_SOL_TAU,
+    sol_start_percent=DEFAULT_SOL_START_PERCENT,
+    sol_end_percent=DEFAULT_SOL_END_PERCENT,
     sol_dense_blocks=DEFAULT_SOL_DENSE_BLOCKS,
     bypass_chunk_ffn=False,
     disable_dynamic_vram=None,
     merged_model_name=None,
     merged_lora_node_ids=None,
+    composited_reference=False,
 ):
     with source.open(encoding="utf-8") as handle:
         workflow = json.load(handle)
@@ -1378,6 +1531,7 @@ def patch_workflow(
     if not isinstance(image_values, list) or not image_values:
         raise RuntimeError("Node LoadImage không có widgets_values hợp lệ")
     image_values[0] = image_name
+    configure_reference_resize(workflow, composited=composited_reference)
     configure_face_reference(workflow, face_image_name=face_image_name)
     configure_scene_reference(workflow, scene_image_name=scene_image_name)
 
@@ -1441,6 +1595,8 @@ def patch_workflow(
         workflow,
         enable=sol_attn,
         tau=sol_tau,
+        start_percent=sol_start_percent,
+        end_percent=sol_end_percent,
         dense_blocks=sol_dense_blocks,
     )
 
@@ -2271,12 +2427,17 @@ def main():
         print(" · ".join(parts), flush=True)
 
     use_sol_attn = bool(args.sol_attn)
+    sol_ref_sinks = False
     if use_sol_attn and not sparse_attention_available(comfyui):
         print(
             "ComfyUI chưa có comfy_extras/nodes_sparse_attention.py (yêu cầu >= v0.44); bỏ qua Sol-Attn",
             flush=True,
         )
         use_sol_attn = False
+    if use_sol_attn:
+        sol_ref_sinks = ensure_scail2_sol_attn_sink_hook(comfyui) is not None
+        if sol_ref_sinks:
+            print("Đã cài hook Sol-Attn reference sinks cho SCAILWanModel (giữ dense toàn bộ token ảnh tham chiếu)", flush=True)
     use_fast_fp8 = bool(args.fast_fp8)
     if use_fast_fp8 and not detect_ada_fp8_support():
         print("GPU không phải Ada/SM89+; bỏ qua --fast fp8_matrix_mult cublas_ops", flush=True)
@@ -2351,17 +2512,20 @@ def main():
             lightx2v_strength=args.lightx2v_strength,
             sol_attn=use_sol_attn,
             sol_tau=args.sol_tau,
+            sol_start_percent=args.sol_start_percent,
+            sol_end_percent=args.sol_end_percent,
             sol_dense_blocks=args.sol_dense_blocks,
             bypass_chunk_ffn=use_bypass_chunk_ffn,
             disable_dynamic_vram=use_disable_dynamic_vram,
             merged_model_name=merged_model_name,
             merged_lora_node_ids=merged_lora_node_ids,
+            composited_reference=use_remote_scene_composite,
         )
         print(
             f"Workflow đã patch ({target_frames} frame @ {render_fps} FPS"
             f"{f', {args.steps} steps' if args.steps else ''}"
             f"{f', lightx2v={args.lightx2v_strength:g}' if args.lightx2v_strength is not None else ''}"
-            f"{f', sol-attn(tau={args.sol_tau:g})' if use_sol_attn else ''}"
+            f"{f', sol-attn(tau={args.sol_tau:g}, end={args.sol_end_percent:g}, ref-sinks={sol_ref_sinks})' if use_sol_attn else ''}"
             f"{', fast-fp8' if use_fast_fp8 else ''}"
             f"{', premerged-loras' if merged_model_name else ''}"
             f"{', no-dynamic-vram' if use_disable_dynamic_vram else ''}"
@@ -2420,7 +2584,10 @@ def main():
             "lightx2v_strength": args.lightx2v_strength,
             "sol_attn": use_sol_attn,
             "sol_tau": args.sol_tau if use_sol_attn else None,
+            "sol_start_percent": args.sol_start_percent if use_sol_attn else None,
+            "sol_end_percent": args.sol_end_percent if use_sol_attn else None,
             "sol_dense_blocks": args.sol_dense_blocks if use_sol_attn else None,
+            "sol_ref_sinks": sol_ref_sinks if use_sol_attn else False,
             "fast_fp8": use_fast_fp8,
             "premerge_loras": bool(merged_model_name),
             "merged_model": merged_model_name,

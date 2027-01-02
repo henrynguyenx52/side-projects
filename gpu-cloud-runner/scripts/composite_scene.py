@@ -174,10 +174,10 @@ def compute_placement(
     *,
     touches_bottom: bool,
     max_w_ratio: float = 0.90,
-    max_h_ratio: float = 0.94,
+    max_h_ratio: float = 0.92,
 ) -> tuple[int, int, int, int]:
     target_w = max(1, int(round(canvas_w * max_w_ratio)))
-    target_h = max(1, int(round(canvas_h * (0.96 if touches_bottom else max_h_ratio))))
+    target_h = max(1, int(round(canvas_h * (0.91 if touches_bottom else max_h_ratio))))
     scale = min(target_w / max(1, crop_w), target_h / max(1, crop_h))
     new_w = max(1, min(canvas_w, int(round(crop_w * scale))))
     new_h = max(1, min(canvas_h, int(round(crop_h * scale))))
@@ -192,17 +192,19 @@ def decontaminate_and_refine(
     crop_alpha: np.ndarray,
     *,
     edge_rgb: np.ndarray | None = None,
-    edge_erode: int = 2,
+    edge_erode: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Strip background color spill from semi-transparent & boundary pixels using PyMatting."""
-    alpha_clean = np.clip((crop_alpha - 0.03) / 0.97, 0.0, 1.0)
+    """Strip background color spill & smoky hair-fringe haze using PyMatting."""
+    # Trim BiRefNet's wide low-alpha haze around wispy hair (<0.14) while firming
+    # solid interior hair strands (>=0.96) before foreground color estimation.
+    alpha_clean = np.clip((crop_alpha - 0.14) / 0.82, 0.0, 1.0)
     cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
 
     alpha_final = alpha_clean
     for _ in range(max(0, int(edge_erode))):
         alpha_final = grey_erosion(alpha_final, footprint=cross)
-    alpha_final = np.clip(gaussian_filter(alpha_final, sigma=0.65), 0.0, 1.0)
-    alpha_final = np.where(alpha_final < 0.015, 0.0, alpha_final)
+    alpha_final = np.clip(gaussian_filter(alpha_final, sigma=0.45), 0.0, 1.0)
+    alpha_final = np.where(alpha_final < 0.05, 0.0, alpha_final)
 
     # Pull foreground estimation guide 2px further inside alpha_final so any
     # bright/white halo pixels near the rim are overwritten with interior colors.
@@ -263,7 +265,7 @@ def composite_subject_onto_scene(
     target_width: int = DEFAULT_TARGET_WIDTH,
     target_height: int = DEFAULT_TARGET_HEIGHT,
     harmonize: float = 0.25,
-    edge_erode: int = 2,
+    edge_erode: int = 1,
 ) -> tuple[Image.Image, dict]:
     started = time.monotonic()
     if alpha is None:
@@ -346,7 +348,7 @@ def parse_args():
     parser.add_argument("--width", type=int, default=DEFAULT_TARGET_WIDTH)
     parser.add_argument("--height", type=int, default=DEFAULT_TARGET_HEIGHT)
     parser.add_argument("--harmonize", type=float, default=0.25)
-    parser.add_argument("--edge-erode", type=int, default=2)
+    parser.add_argument("--edge-erode", type=int, default=1)
     return parser.parse_args()
 
 

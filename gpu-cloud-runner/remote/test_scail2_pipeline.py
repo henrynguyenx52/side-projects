@@ -822,7 +822,7 @@ class Scail2PipelineTest(unittest.TestCase):
             sol = sol_nodes[0]
             self.assertEqual(
                 sol["widgets_values"],
-                ["sol-attn", 1.0, 0.0, 1.0, "0, 1, 38, 39", 12288, 256, "exact_kv_and_rows", True],
+                ["sol-attn", 1.0, 0.0, 0.74, "0, 1, 38, 39", 12288, 256, "exact_kv_and_rows", True],
             )
             sampling_link_id = next(item for item in nodes[11]["inputs"] if item["name"] == "model")["link"]
             sampling_link = next(link for link in graph["links"] if link[0] == sampling_link_id)
@@ -1193,6 +1193,131 @@ class Scail2PipelineTest(unittest.TestCase):
             self.assertEqual(meta["provider"], "CUDAExecutionProvider")
             self.assertEqual(dest.read_bytes(), b"PNG-COMPOSITED")
             self.assertEqual(preview.read_bytes(), b"PNG-COMPOSITED")
+
+    def test_sol_attn_defaults_reference_area_resize_and_scail_sink_hook(self):
+        # Default CLI flags use safer tau=1.2 and end_percent=0.74 (dense final step)
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--sol-attn",
+        ]):
+            parsed = PIPELINE.parse_args()
+            self.assertEqual(parsed.sol_tau, 1.2)
+            self.assertEqual(parsed.sol_start_percent, 0.0)
+            self.assertEqual(parsed.sol_end_percent, 0.74)
+
+        with patch("sys.argv", [
+            "scail2_pipeline.py", "--comfyui", "/c", "--workflow", "/w.json",
+            "--image", "body.png", "--video", "v.mp4", "--output-dir", "/o",
+            "--sol-attn", "--sol-start-percent", "0.1", "--sol-end-percent", "0.8",
+        ]):
+            custom = PIPELINE.parse_args()
+            self.assertEqual(custom.sol_start_percent, 0.1)
+            self.assertEqual(custom.sol_end_percent, 0.8)
+
+        # Composited reference switches node 17 resize from lanczos -> area (anti-ringing)
+        v53_source = WORKFLOW.with_name("SCAIL2_V53_4090_20S.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out_comp = root / "v53_composited.json"
+            with patch.object(PIPELINE, "detect_sage_attention_mode", return_value="sageattn_qk_int8_pv_fp8_cuda++"):
+                PIPELINE.patch_workflow(
+                    v53_source, out_comp, "char.png", "drive.mp4", "job/res",
+                    sage_attention_mode=None, torch_compile=True, target_frames=340,
+                    fps=24, steps=4, lightx2v_strength=0.88,
+                    sol_attn=True, composited_reference=True,
+                )
+            graph = json.loads(out_comp.read_text(encoding="utf-8"))
+            nodes = {n["id"]: n for n in graph["nodes"]}
+            self.assertEqual(nodes[17]["widgets_values"][2], "area")
+            sol = next(n for n in graph["nodes"] if n.get("type") == "BlockSparseAttention")
+            self.assertEqual(
+                sol["widgets_values"],
+                ["sol-attn", 1.2, 0.0, 0.74, "0, 1, 38, 39", 12288, 256, "exact_kv_and_rows", True],
+            )
+
+            # Install and execute the generated ComfyUI sink hook against a fake SCAILWanModel
+            comfy = root / "ComfyUI"
+            (comfy / "custom_nodes").mkdir(parents=True)
+            hook_path = PIPELINE.ensure_scail2_sol_attn_sink_hook(comfy)
+            self.assertEqual(hook_path, comfy / "custom_nodes" / PIPELINE.SOL_ATTN_SINK_HOOK_FILENAME)
+            self.assertTrue(hook_path.is_file())
+
+            import sys
+            import types
+
+            seen_layouts = []
+
+            class FakeTensor:
+                def __init__(self, shape):
+                    self.shape = shape
+                    self.ndim = len(shape)
+
+            class FakeSCAILWanModel:
+                patch_size = (1, 2, 2)
+
+                def forward_orig(self, x, t, context, transformer_options=None, **_kwargs):
+                    seen_layouts.append(transformer_options.get("minimax_h3_layout"))
+                    return "ok"
+
+            fake_comfy = types.ModuleType("comfy")
+            fake_ldm = types.ModuleType("comfy.ldm")
+            fake_wan = types.ModuleType("comfy.ldm.wan")
+            fake_model = types.ModuleType("comfy.ldm.wan.model")
+            fake_model.SCAILWanModel = FakeSCAILWanModel
+            fake_wan.model = fake_model
+            fake_ldm.wan = fake_wan
+            fake_comfy.ldm = fake_ldm
+
+            with patch.dict(sys.modules, {
+                "comfy": fake_comfy,
+                "comfy.ldm": fake_ldm,
+                "comfy.ldm.wan": fake_wan,
+                "comfy.ldm.wan.model": fake_model,
+            }):
+                hook_spec = importlib.util.spec_from_file_location("scail2_sol_attn_sinks_test", hook_path)
+                hook_mod = importlib.util.module_from_spec(hook_spec)
+                hook_spec.loader.exec_module(hook_mod)
+
+                model = FakeSCAILWanModel()
+                opts = {}
+                # Window 1: 1 ref frame + 21 video frames + 21 half-res pose frames = 50576 tokens
+                res = model.forward_orig(
+                    FakeTensor((1, 16, 21, 116, 64)),
+                    None,
+                    None,
+                    transformer_options=opts,
+                    reference_latent=FakeTensor((1, 16, 1, 116, 64)),
+                    pose_latents=FakeTensor((1, 16, 21, 58, 32)),
+                )
+                self.assertEqual(res, "ok")
+                self.assertNotIn("minimax_h3_layout", opts)
+                # Second call with same shapes reuses cached layout object (torch.compile-friendly)
+                model.forward_orig(
+                    FakeTensor((1, 16, 21, 116, 64)),
+                    None,
+                    None,
+                    transformer_options=opts,
+                    reference_latent=FakeTensor((1, 16, 1, 116, 64)),
+                    pose_latents=FakeTensor((1, 16, 21, 58, 32)),
+                )
+                # Window 2: 1 ref + 22 video + 22 pose = 52896 tokens
+                model.forward_orig(
+                    FakeTensor((1, 16, 22, 116, 64)),
+                    None,
+                    None,
+                    transformer_options=opts,
+                    reference_latent=FakeTensor((1, 16, 1, 116, 64)),
+                    pose_latents=FakeTensor((1, 16, 22, 58, 32)),
+                )
+                self.assertTrue(hook_mod.install_scail2_sol_attn_sink_patch())
+
+            self.assertEqual(len(seen_layouts), 3)
+            self.assertIs(seen_layouts[0], seen_layouts[1])
+            self.assertEqual(seen_layouts[0].seq_len, 50576)
+            self.assertEqual(seen_layouts[0].segments, ((0, 1856, "ref"), (1856, 50576, "video")))
+            self.assertEqual(seen_layouts[2].seq_len, 52896)
+            self.assertEqual(seen_layouts[2].segments, ((0, 1856, "ref"), (1856, 52896, "video")))
 
 
 if __name__ == "__main__":
